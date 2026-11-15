@@ -56,6 +56,8 @@ import mwparserfromhell
 import pandas as pd
 import pywikibot
 from pywikibot import pagegenerators
+import sys
+sys.path.append("ro_climate")
 from ro_climate import (
     DEFAULT_STORE,
     RoClimate,
@@ -91,9 +93,14 @@ ROMANIAN_MONTHS = (
     "decembrie",
 )
 
-CLIMATE_SECTION_TITLES = {"climă", "clima", "climat", "date climatice", "date meteo"}
-GEOGRAPHY_SECTION_TITLES = {"geografie", "geografia", "date geografice", "descriere geografica"}
-DEMOGRAPHY_SECTION_TITLES = {"demografie", "demografia", "date demografice"}
+CLIMATE_SECTION_TITLES = {"clima", "climat", "climatul", "date meteo",
+                          "date climatice", "relief si clima", "geografie si clima", "climatul comunei"}
+GEOGRAPHY_SECTION_TITLES = {"geografie", "geografia", "date geografice",
+                            "descriere geografica", "cadru geografic",
+                            "cadru natural", "cadrul natural",
+                            "cadrul geografic", "geografia comunei"}
+DEMOGRAPHY_SECTION_TITLES = {"demografie", "demografia", "date demografice", "populatie", "populatia", "recensamantul din 1930"}
+REF_SECTION_TITLES = {"note", "referinte", "referinte si note", "note si referinte"}
 SECTION_PATTERN = re.compile(
     r"^(={2,6})\s*(.+?)\s*\1\s*$", re.MULTILINE
 )
@@ -337,10 +344,14 @@ def normalize_place_name(name: str) -> str:
     text = re.sub(r"[^a-z0-9]+", " ", text.casefold())
     return " ".join(text.split())
 
+def section_count(text: str) -> int:
+    """Return the number of sections in the text."""
+    return len(SECTION_PATTERN.findall(text))
+
 
 def find_section(
     text: str, titles: set[str]
-) -> tuple[int, int, int, str] | None:
+) -> tuple[int, int, int, str, int] | None:
     """Return ``(start, end, level, title)`` for the first matching section.
 
     ``end`` is the position of the next heading at the same or a higher
@@ -357,7 +368,7 @@ def find_section(
             if len(following.group(1)) <= level:
                 end = following.start()
                 break
-        return match.start(), end, level, title
+        return match.start(), end, level, title, len(headings)
     return None
 
 
@@ -387,12 +398,12 @@ def add_weather_section(
     """
     section = find_section(text, CLIMATE_SECTION_TITLES)
     if section is not None:
-        _start, end, _level, title = section
+        _start, end, _level, title, count = section
         return insert_block(text, end, block), f"section '{title}'"
 
     section = find_section(text, GEOGRAPHY_SECTION_TITLES)
     if section is not None:
-        _start, end, level, title = section
+        _start, end, level, title, count = section
         heading = "=" * (level + 1)
         normalized = normalize_heading(title)
         climate = "Clima" if normalized == "geografia" else "Climă"
@@ -403,17 +414,42 @@ def add_weather_section(
         )
 
     section = find_section(text, DEMOGRAPHY_SECTION_TITLES)
-    if section is None:
-        return None
-    start, _end, level, title = section
-    heading = "=" * level
-    normalized = normalize_heading(title)
-    geography = "Geografia" if normalized == "demografia" else "Geografie"
-    section_block = f"{heading} {geography} {heading}\n\n{block}"
-    return (
-        insert_block(text, start, section_block),
-        f"section before '{title}'",
-    )
+    if section is not None:
+        start, _end, level, title, count = section
+        heading = "=" * level
+        normalized = normalize_heading(title)
+        geography = "Geografia" if normalized.endswith("a") else "Geografie"
+        climate = "Clima" if normalized.endswith("a") else "Climă"
+        section_block = f"{heading} {geography} {heading}\n{heading}= {climate} ={heading}\n\n{block}"
+        return (
+            insert_block(text, start, section_block),
+            f"section before '{title}'",
+        )
+
+    section = find_section(text, REF_SECTION_TITLES)
+    if section is not None:
+        start, _end, level, title, count = section
+        if count == 1: #only if this is the only section
+            heading = "=" * level
+            section_block = f"{heading} Geografie {heading}\n{heading}= Climă ={heading}\n\n{block}"
+            return (
+                insert_block(text, start, section_block),
+                f"section before '{title}'",
+            )
+
+    # If there are no sections at all, add references and then add the climate
+    # section before the references section. This is a fallback for pages that
+    # have no sections.
+    if section_count(text) == 0:
+        from scripts.noreferences import NoReferencesBot
+        bot = NoReferencesBot(**{'verbose': False, 'force': True})
+        newtext = bot.addReferences(text)
+        section_block, explanation = add_weather_section(newtext, block)
+        return section_block, explanation + " added at the end of the page"
+
+    return None
+
+
 
 
 def replace_or_add_weather_section(
@@ -567,10 +603,10 @@ def load_comparison_frame(
     start_year: int,
     end_year: int,
 ) -> pd.DataFrame:
-    """Return the daily means for the comparison period.
+    """Return the daily series for the comparison period.
 
-    Only the ``mean`` reduction is needed because the narrative compares the
-    mean temperature and the mean annual precipitation with 1961-2000.
+    The narrative uses the means for the 1961-2000 comparison and the spatial
+    extremes for the absolute records, so all three reductions are loaded.
     """
     start = f"{start_year}-01-01"
     end = f"{end_year}-12-31"
@@ -581,7 +617,7 @@ def load_comparison_frame(
             start=start,
             end=end,
             variables=CLIMATE_VARIABLES,
-            reductions=("mean",),
+            reductions=("mean", "max", "min"),
         )
         return pd.DataFrame(
             {
@@ -933,6 +969,7 @@ def build_weather_box(
         "{{Weather box",
         f"|location={title} (temperaturi și precipitații {start_year}–{end_year})",
         "|metric first=yes",
+        "|width=auto", # to fit the table next to the infobox
         "|automatic=yes",
     ]
 
@@ -950,14 +987,14 @@ def build_weather_box(
 
     lines.append("|precipitation colour=green")
     for month_name, month_number in zip(MONTH_NAMES, range(1, 13)):
-        value = format_number(values["precipitation mm"].get(month_number))
+        value = format_number(values["precipitation mm"].get(month_number), 0)
         if value is not None:
             lines.append(f"|{month_name} precipitation mm={value}")
 
     threshold = f"{PRECIPITATION_DAYS_THRESHOLD:.1f}".replace(".", ",")
     lines.append(f"|unit precipitation days={threshold} mm")
     for month_name, month_number in zip(MONTH_NAMES, range(1, 13)):
-        value = format_number(values["precipitation days"].get(month_number))
+        value = format_number(values["precipitation days"].get(month_number), 0)
         if value is not None:
             lines.append(f"|{month_name} precipitation days={value}")
 
@@ -1059,18 +1096,18 @@ def process_page(
         pywikibot.warning(f"Skipping {page.title()}: {reason}")
         return
 
-    if marked is None and not spans:
-        section = find_section(text, CLIMATE_SECTION_TITLES)
-        if section is None:
-            section = find_section(text, GEOGRAPHY_SECTION_TITLES)
-        if section is None:
-            section = find_section(text, DEMOGRAPHY_SECTION_TITLES)
-        if section is None:
-            pywikibot.warning(
-                f"Skipping {page.title()}: no Climă/Climat, Geografie, or "
-                "Demografie section"
-            )
-            return
+    # if marked is None and not spans:
+    #     section = find_section(text, CLIMATE_SECTION_TITLES)
+    #     if section is None:
+    #         section = find_section(text, GEOGRAPHY_SECTION_TITLES)
+    #     if section is None:
+    #         section = find_section(text, DEMOGRAPHY_SECTION_TITLES)
+    #     if section is None:
+    #         pywikibot.warning(
+    #             f"Skipping {page.title()}: no Climă/Climat, Geografie, or "
+    #             "Demografie section"
+    #         )
+    #         return
 
     try:
         _siruta, lat, lon, geoshape = get_siruta_and_location(page)
