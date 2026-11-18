@@ -28,7 +28,9 @@ level is inserted immediately before the
 ``Demografie``/``Demografia``/``Date demografice`` section.  When the only
 top-level sections are the optional trailing ones (``Note``, ``Vezi și``,
 ``Bibliografie``, ``Lectură suplimentară``, ``Legături externe``), the new
-sections are inserted before the first of them.
+sections are inserted before the first of them.  When exactly one top-level
+``Așezare``/``Localizare``/``Amplasare`` section exists, they are inserted
+after it.
 
 The year range defaults to 2001-2025 and can be changed with
 ``-start-year:`` and ``-end-year:``.  The range must lie within the data,
@@ -101,8 +103,23 @@ CLIMATE_SECTION_TITLES = {"clima", "climat", "climatul", "date meteo",
 GEOGRAPHY_SECTION_TITLES = {"geografie", "geografia", "date geografice",
                             "descriere geografica", "cadru geografic",
                             "cadru natural", "cadrul natural",
-                            "cadrul geografic", "geografia comunei"}
+                            "cadrul geografic", "geografia comunei",
+                            "caracteristici geografice"}
 DEMOGRAPHY_SECTION_TITLES = {"demografie", "demografia", "date demografice", "populatie", "populatia", "recensamantul din 1930"}
+LOCATION_SECTION_TITLES = {
+    "asezare",
+    "asezarea",
+    "asezare geografica",
+    "asezarea geografica",
+    "localizare",
+    "localizare geografica",
+    "amplasare",
+    "amplasare geografica",
+    "amplasare geografica, vecinatati, detalii",
+    "amplasare geografica. suprafata",
+    "amplasament",
+    "pozitie geografica",
+}
 
 # Optional trailing sections. When an article's top-level headings are all in
 # this set, the climate section is inserted before the first of them.
@@ -448,8 +465,11 @@ def find_section_target(sections: list[Section]) -> WeatherTarget | None:
     If neither exists, a ``Geografie``/``Geografia`` section at the same level
     is inserted immediately before the demography section.  When all
     top-level headings are optional trailing sections, the new sections are
-    inserted before the first one.  Pages without headings use the references
-    fallback, which is resolved when the block is placed.
+    inserted before the first one.  When exactly one top-level location
+    section (``Așezare``, ``Localizare``, ``Amplasare``…) exists, a
+    ``Geografie`` section with a ``Climă`` subsection is added after it.
+    Pages without headings use the references fallback, which is resolved
+    when the block is placed.
     """
     section = find_section(sections, CLIMATE_SECTION_TITLES)
     if section is not None:
@@ -471,9 +491,9 @@ def find_section_target(sections: list[Section]) -> WeatherTarget | None:
     section = find_section(sections, DEMOGRAPHY_SECTION_TITLES)
     if section is not None:
         heading = "=" * section.level
-        feminine = section.key.endswith("a")
-        geography = "Geografia" if feminine else "Geografie"
-        climate = "Clima" if feminine else "Climă"
+        articulated = section.key.endswith("a")
+        geography = "Geografia" if articulated else "Geografie"
+        climate = "Clima" if articulated else "Climă"
         return WeatherTarget(
             section.start,
             section.start,
@@ -501,6 +521,30 @@ def find_section_target(sections: list[Section]) -> WeatherTarget | None:
             prefix=(
                 f"{heading} Geografie {heading}\n"
                 f"{heading}= Climă ={heading}\n\n"
+            ),
+        )
+
+    locations = [
+        section
+        for section in sections
+        if section.level == 2 and section.key in LOCATION_SECTION_TITLES
+    ]
+    if len(locations) > 1:
+        return None
+
+    if locations:
+        section = locations[0]
+        heading = "=" * section.level
+        articulated = section.key.endswith("a")
+        geography = "Geografia" if articulated else "Geografie"
+        climate = "Clima" if articulated else "Climă"
+        return WeatherTarget(
+            section.end,
+            section.end,
+            f"section after '{section.title}'",
+            prefix=(
+                f"{heading} {geography} {heading}\n"
+                f"{heading}= {climate} ={heading}\n\n"
             ),
         )
 
