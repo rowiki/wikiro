@@ -53,7 +53,7 @@ import math
 import re
 import unicodedata
 from datetime import date
-from typing import Iterable
+from typing import Iterable, NamedTuple
 
 import mwparserfromhell
 import pandas as pd
@@ -124,6 +124,28 @@ FINAL_SECTION_TITLES = {
 SECTION_PATTERN = re.compile(
     r"^(={2,6})\s*(.+?)\s*\1\s*$", re.MULTILINE
 )
+
+
+class Section(NamedTuple):
+    """A heading and the span of the section it starts."""
+
+    start: int
+    end: int
+    level: int
+    title: str
+    key: str
+
+
+class WeatherTarget(NamedTuple):
+    """Where the climate section goes and which box to keep."""
+
+    start: int
+    end: int
+    location: str
+    prefix: str = ""
+    box_span: tuple[int, int] | None = None
+    needs_references: bool = False
+
 
 SIRUTA_PAGE_QUERY = """
 SELECT DISTINCT ?item ?siruta WHERE {
@@ -311,25 +333,31 @@ def find_weather_box_spans(
     return spans
 
 
+def find_weather_boxes_in_section(
+    text: str, marked: tuple[int, int]
+) -> list[tuple[int, int, mwparserfromhell.nodes.Template]]:
+    """Return the Weather boxes inside the marked section."""
+    start, end = marked
+    return [
+        (start + box_start, start + box_end, template)
+        for box_start, box_end, template in find_weather_box_spans(
+            text[start:end]
+        )
+    ]
+
+
 def can_update_weather_section(
     marked: tuple[int, int] | None,
     spans: list[tuple[int, int, mwparserfromhell.nodes.Template]],
 ) -> tuple[bool, str]:
-    """Return whether the weather section may be updated."""
+    """Return whether the weather section may be updated.
+
+    Boxes outside a marked section are ignored: the markers define the span
+    that gets replaced.
+    """
     if marked is not None:
-        start, end = marked
-        inside = [span for span in spans if start <= span[0] < end]
-        outside = [
-            span for span in spans if not (start <= span[0] < end)
-        ]
-        if outside:
-            return False, "Weather box outside the marked section"
-        if len(inside) > 1:
+        if len(spans) > 1:
             return False, "multiple Weather boxes in the marked section"
-        if any(
-            not weather_box_is_automatic(span[2]) for span in inside
-        ):
-            return False, "Weather box in the marked section is not automatic"
         return True, ""
     if len(spans) > 1:
         return False, "multiple Weather boxes"
@@ -365,26 +393,36 @@ def normalize_place_name(name: str) -> str:
     return " ".join(text.split())
 
 
-def find_section(
-    text: str, titles: set[str]
-) -> tuple[int, int, int, str] | None:
-    """Return ``(start, end, level, title)`` for the first matching section.
-
-    ``end`` is the position of the next heading at the same or a higher
-    level, or the end of the text.
-    """
-    headings = list(SECTION_PATTERN.finditer(text))
-    for index, match in enumerate(headings):
+def parse_sections(text: str) -> list[Section]:
+    """Return the headings of ``text`` with the span of each section."""
+    matches = list(SECTION_PATTERN.finditer(text))
+    ends = [len(text)] * len(matches)
+    stack: list[tuple[int, int]] = []
+    for index, match in enumerate(matches):
         level = len(match.group(1))
-        title = match.group(2).strip()
-        if normalize_heading(title) not in titles:
-            continue
-        end = len(text)
-        for following in headings[index + 1:]:
-            if len(following.group(1)) <= level:
-                end = following.start()
-                break
-        return match.start(), end, level, title
+        while stack and stack[-1][1] >= level:
+            previous, _previous_level = stack.pop()
+            ends[previous] = match.start()
+        stack.append((index, level))
+    return [
+        Section(
+            start=match.start(),
+            end=ends[index],
+            level=len(match.group(1)),
+            title=match.group(2).strip(),
+            key=normalize_heading(match.group(2)),
+        )
+        for index, match in enumerate(matches)
+    ]
+
+
+def find_section(
+    sections: list[Section], titles: set[str]
+) -> Section | None:
+    """Return the first section whose heading is in ``titles``."""
+    for section in sections:
+        if section.key in titles:
+            return section
     return None
 
 
@@ -402,107 +440,105 @@ def insert_block(text: str, end: int, block: str) -> str:
     return prefix + lead + block + trail + suffix
 
 
-def add_weather_section(
-    text: str, block: str
-) -> tuple[str, str] | None:
-    """Return ``(new_text, location)`` with the climate block added.
+def find_section_target(sections: list[Section]) -> WeatherTarget | None:
+    """Return where the climate section goes, or ``None`` if it goes nowhere.
 
     The block is appended to a ``Climă``/``Climat`` section when one exists.
     Otherwise a ``Climă`` subsection is created at the end of ``Geografie``.
     If neither exists, a ``Geografie``/``Geografia`` section at the same level
     is inserted immediately before the demography section.  When all
     top-level headings are optional trailing sections, the new sections are
-    inserted before the first one.
+    inserted before the first one.  Pages without headings use the references
+    fallback, which is resolved when the block is placed.
     """
-    section = find_section(text, CLIMATE_SECTION_TITLES)
+    section = find_section(sections, CLIMATE_SECTION_TITLES)
     if section is not None:
-        _start, end, _level, title = section
-        return insert_block(text, end, block), f"section '{title}'"
-
-    section = find_section(text, GEOGRAPHY_SECTION_TITLES)
-    if section is not None:
-        _start, end, level, title = section
-        heading = "=" * (level + 1)
-        normalized = normalize_heading(title)
-        climate = "Clima" if normalized == "geografia" else "Climă"
-        section_block = f"{heading} {climate} {heading}\n\n{block}"
-        return (
-            insert_block(text, end, section_block),
-            f"subsection under '{title}'",
+        return WeatherTarget(
+            section.end, section.end, f"section '{section.title}'"
         )
 
-    section = find_section(text, DEMOGRAPHY_SECTION_TITLES)
+    section = find_section(sections, GEOGRAPHY_SECTION_TITLES)
     if section is not None:
-        start, _end, level, title = section
-        heading = "=" * level
-        normalized = normalize_heading(title)
-        geography = "Geografia" if normalized.endswith("a") else "Geografie"
-        climate = "Clima" if normalized.endswith("a") else "Climă"
-        section_block = (
-            f"{heading} {geography} {heading}\n"
-            f"{heading}= {climate} ={heading}\n\n{block}"
-        )
-        return (
-            insert_block(text, start, section_block),
-            f"section before '{title}'",
+        heading = "=" * (section.level + 1)
+        climate = "Clima" if section.key == "geografia" else "Climă"
+        return WeatherTarget(
+            section.end,
+            section.end,
+            f"subsection under '{section.title}'",
+            prefix=f"{heading} {climate} {heading}\n\n",
         )
 
-    headings = list(SECTION_PATTERN.finditer(text))
-    if headings:
-        top_level = min(len(match.group(1)) for match in headings)
-        top_headings = [
-            match
-            for match in headings
-            if len(match.group(1)) == top_level
-        ]
-        if all(
-            normalize_heading(match.group(2)) in FINAL_SECTION_TITLES
-            for match in top_headings
-        ):
-            first = top_headings[0]
-            title = first.group(2).strip()
-            heading = "=" * top_level
-            section_block = (
+    section = find_section(sections, DEMOGRAPHY_SECTION_TITLES)
+    if section is not None:
+        heading = "=" * section.level
+        feminine = section.key.endswith("a")
+        geography = "Geografia" if feminine else "Geografie"
+        climate = "Clima" if feminine else "Climă"
+        return WeatherTarget(
+            section.start,
+            section.start,
+            f"section before '{section.title}'",
+            prefix=(
+                f"{heading} {geography} {heading}\n"
+                f"{heading}= {climate} ={heading}\n\n"
+            ),
+        )
+
+    if not sections:
+        return WeatherTarget(0, 0, "", needs_references=True)
+
+    top_level = min(section.level for section in sections)
+    top_sections = [
+        section for section in sections if section.level == top_level
+    ]
+    if all(section.key in FINAL_SECTION_TITLES for section in top_sections):
+        first = top_sections[0]
+        heading = "=" * top_level
+        return WeatherTarget(
+            first.start,
+            first.start,
+            f"section before '{first.title}'",
+            prefix=(
                 f"{heading} Geografie {heading}\n"
-                f"{heading}= Climă ={heading}\n\n{block}"
-            )
-            return (
-                insert_block(text, first.start(), section_block),
-                f"section before '{title}'",
-            )
-
-    # If there are no sections at all, add references and then add the climate
-    # section before the references section. This is a fallback for pages that
-    # have no sections.
-    if not headings:
-        from scripts.noreferences import NoReferencesBot
-        bot = NoReferencesBot(**{'verbose': False, 'force': True})
-        newtext = bot.addReferences(text)
-        section_block, explanation = add_weather_section(newtext, block)
-        return section_block, explanation + " added at the end of the page"
+                f"{heading}= Climă ={heading}\n\n"
+            ),
+        )
 
     return None
 
 
-
-
-def replace_or_add_weather_section(
-    text: str,
-    block: str,
-    marked: tuple[int, int] | None,
-    spans: list[tuple[int, int, mwparserfromhell.nodes.Template]],
+def apply_weather_target(
+    text: str, block: str, target: WeatherTarget
 ) -> tuple[str, str] | None:
-    """Return ``(new_text, location)`` with the climate block placed."""
-    if marked is not None:
-        start, end = marked
-        return text[:start] + block + text[end:], "marked section"
-    if spans:
-        start, end, _template = spans[0]
+    """Return ``(new_text, location)`` with ``block`` placed."""
+    if target.needs_references:
+        from scripts.noreferences import NoReferencesBot
+        bot = NoReferencesBot(**{'verbose': False, 'force': True})
+        newtext = bot.addReferences(text)
+        if newtext == text:
+            return None
+        result = add_weather_section(newtext, block)
+        if result is None:
+            return None
+        new_text, explanation = result
+        return new_text, explanation + " added at the end of the page"
+    if target.start == target.end:
         return (
-            text[:start] + block + text[end:],
-            "existing automatic Weather box",
+            insert_block(text, target.start, target.prefix + block),
+            target.location,
         )
-    return add_weather_section(text, block)
+    return (
+        text[:target.start] + target.prefix + block + text[target.end:],
+        target.location,
+    )
+
+
+def add_weather_section(text: str, block: str) -> tuple[str, str] | None:
+    """Return ``(new_text, location)`` with the climate block added."""
+    target = find_section_target(parse_sections(text))
+    if target is None:
+        return None
+    return apply_weather_target(text, block, target)
 
 
 def parse_year_options(args: list[str]) -> tuple[int, int, list[str]]:
@@ -1124,24 +1160,34 @@ def process_page(
     if marked is not None and not force:
         pywikibot.output(f"{page.title()}: found marked climate section, skipping")
         return
-    spans = find_weather_box_spans(text)
+    if marked is not None:
+        spans = find_weather_boxes_in_section(text, marked)
+    else:
+        spans = find_weather_box_spans(text)
     allowed, reason = can_update_weather_section(marked, spans)
     if not allowed:
         pywikibot.warning(f"Skipping {page.title()}: {reason}")
         return
 
-    # if marked is None and not spans:
-    #     section = find_section(text, CLIMATE_SECTION_TITLES)
-    #     if section is None:
-    #         section = find_section(text, GEOGRAPHY_SECTION_TITLES)
-    #     if section is None:
-    #         section = find_section(text, DEMOGRAPHY_SECTION_TITLES)
-    #     if section is None:
-    #         pywikibot.warning(
-    #             f"Skipping {page.title()}: no Climă/Climat, Geografie, or "
-    #             "Demografie section"
-    #         )
-    #         return
+    if marked is not None:
+        keep_box = bool(spans) and not weather_box_is_automatic(spans[0][2])
+        target = WeatherTarget(
+            marked[0],
+            marked[1],
+            "marked section",
+            box_span=(spans[0][0], spans[0][1]) if keep_box else None,
+        )
+    elif spans:
+        target = WeatherTarget(
+            spans[0][0], spans[0][1], "existing automatic Weather box"
+        )
+    else:
+        target = find_section_target(parse_sections(text))
+        if target is None:
+            pywikibot.warning(
+                f"Skipping {page.title()}: no place to add the climate section"
+            )
+            return
 
     try:
         _siruta, lat, lon, geoshape = get_siruta_and_location(page)
@@ -1210,12 +1256,13 @@ def process_page(
         pywikibot.error(f"{page.title()}: {exc}")
         return
 
-    values = monthly_weather_values(frame)
-    box = build_weather_box(page.title(), values, start_year, end_year)
+    if target.box_span is not None:
+        box = text[target.box_span[0]:target.box_span[1]]
+    else:
+        values = monthly_weather_values(frame)
+        box = build_weather_box(page.title(), values, start_year, end_year)
     block = build_climate_section(paragraph, box)
-    result = replace_or_add_weather_section(
-        text, block, marked, spans
-    )
+    result = apply_weather_target(text, block, target)
     if result is None:
         pywikibot.warning(
             f"Skipping {page.title()}: no place to add the climate section"
