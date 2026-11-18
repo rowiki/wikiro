@@ -25,7 +25,10 @@ The box is appended to the ``Climă``/``Climat`` section when one exists;
 otherwise a ``Climă`` subsection is created at the end of ``Geografie``.  If
 neither section exists, a ``Geografie``/``Geografia`` section at the same
 level is inserted immediately before the
-``Demografie``/``Demografia``/``Date demografice`` section.
+``Demografie``/``Demografia``/``Date demografice`` section.  When the only
+top-level sections are the optional trailing ones (``Note``, ``Vezi și``,
+``Bibliografie``, ``Lectură suplimentară``, ``Legături externe``), the new
+sections are inserted before the first of them.
 
 The year range defaults to 2001-2025 and can be changed with
 ``-start-year:`` and ``-end-year:``.  The range must lie within the data,
@@ -100,7 +103,24 @@ GEOGRAPHY_SECTION_TITLES = {"geografie", "geografia", "date geografice",
                             "cadru natural", "cadrul natural",
                             "cadrul geografic", "geografia comunei"}
 DEMOGRAPHY_SECTION_TITLES = {"demografie", "demografia", "date demografice", "populatie", "populatia", "recensamantul din 1930"}
-REF_SECTION_TITLES = {"note", "referinte", "referinte si note", "note si referinte"}
+
+# Optional trailing sections. When an article's top-level headings are all in
+# this set, the climate section is inserted before the first of them.
+FINAL_SECTION_TITLES = {
+    "note",
+    "referinte",
+    "referinte si note",
+    "note si referinte",
+    "vezi si",
+    "bibliografie",
+    "lectura suplimentara",
+    "legaturi externe",
+    "personalitati",
+    "imagini",
+    "galerie de imagini",
+    "monumente",
+    "monumente istorice",
+}
 SECTION_PATTERN = re.compile(
     r"^(={2,6})\s*(.+?)\s*\1\s*$", re.MULTILINE
 )
@@ -344,14 +364,10 @@ def normalize_place_name(name: str) -> str:
     text = re.sub(r"[^a-z0-9]+", " ", text.casefold())
     return " ".join(text.split())
 
-def section_count(text: str) -> int:
-    """Return the number of sections in the text."""
-    return len(SECTION_PATTERN.findall(text))
-
 
 def find_section(
     text: str, titles: set[str]
-) -> tuple[int, int, int, str, int] | None:
+) -> tuple[int, int, int, str] | None:
     """Return ``(start, end, level, title)`` for the first matching section.
 
     ``end`` is the position of the next heading at the same or a higher
@@ -368,7 +384,7 @@ def find_section(
             if len(following.group(1)) <= level:
                 end = following.start()
                 break
-        return match.start(), end, level, title, len(headings)
+        return match.start(), end, level, title
     return None
 
 
@@ -394,16 +410,18 @@ def add_weather_section(
     The block is appended to a ``Climă``/``Climat`` section when one exists.
     Otherwise a ``Climă`` subsection is created at the end of ``Geografie``.
     If neither exists, a ``Geografie``/``Geografia`` section at the same level
-    is inserted immediately before the demography section.
+    is inserted immediately before the demography section.  When all
+    top-level headings are optional trailing sections, the new sections are
+    inserted before the first one.
     """
     section = find_section(text, CLIMATE_SECTION_TITLES)
     if section is not None:
-        _start, end, _level, title, count = section
+        _start, end, _level, title = section
         return insert_block(text, end, block), f"section '{title}'"
 
     section = find_section(text, GEOGRAPHY_SECTION_TITLES)
     if section is not None:
-        _start, end, level, title, count = section
+        _start, end, level, title = section
         heading = "=" * (level + 1)
         normalized = normalize_heading(title)
         climate = "Clima" if normalized == "geografia" else "Climă"
@@ -415,32 +433,48 @@ def add_weather_section(
 
     section = find_section(text, DEMOGRAPHY_SECTION_TITLES)
     if section is not None:
-        start, _end, level, title, count = section
+        start, _end, level, title = section
         heading = "=" * level
         normalized = normalize_heading(title)
         geography = "Geografia" if normalized.endswith("a") else "Geografie"
         climate = "Clima" if normalized.endswith("a") else "Climă"
-        section_block = f"{heading} {geography} {heading}\n{heading}= {climate} ={heading}\n\n{block}"
+        section_block = (
+            f"{heading} {geography} {heading}\n"
+            f"{heading}= {climate} ={heading}\n\n{block}"
+        )
         return (
             insert_block(text, start, section_block),
             f"section before '{title}'",
         )
 
-    section = find_section(text, REF_SECTION_TITLES)
-    if section is not None:
-        start, _end, level, title, count = section
-        if count == 1: #only if this is the only section
-            heading = "=" * level
-            section_block = f"{heading} Geografie {heading}\n{heading}= Climă ={heading}\n\n{block}"
+    headings = list(SECTION_PATTERN.finditer(text))
+    if headings:
+        top_level = min(len(match.group(1)) for match in headings)
+        top_headings = [
+            match
+            for match in headings
+            if len(match.group(1)) == top_level
+        ]
+        if all(
+            normalize_heading(match.group(2)) in FINAL_SECTION_TITLES
+            for match in top_headings
+        ):
+            first = top_headings[0]
+            title = first.group(2).strip()
+            heading = "=" * top_level
+            section_block = (
+                f"{heading} Geografie {heading}\n"
+                f"{heading}= Climă ={heading}\n\n{block}"
+            )
             return (
-                insert_block(text, start, section_block),
+                insert_block(text, first.start(), section_block),
                 f"section before '{title}'",
             )
 
     # If there are no sections at all, add references and then add the climate
     # section before the references section. This is a fallback for pages that
     # have no sections.
-    if section_count(text) == 0:
+    if not headings:
         from scripts.noreferences import NoReferencesBot
         bot = NoReferencesBot(**{'verbose': False, 'force': True})
         newtext = bot.addReferences(text)
