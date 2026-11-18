@@ -203,7 +203,7 @@ class DiacriticsProcessing(ItemProcessing, CityData):
         if len(newlabels):
             print(newlabels)
             try:
-                item.editLabels(newlabels, summary="Correcting Romanian diacritics in labels of Romanian cities")
+                self.item.editLabels(newlabels, summary="Correcting Romanian diacritics in labels of Romanian cities")
             except:
                 pass
             #exit(0)
@@ -250,22 +250,20 @@ class CountyProcessing(ItemProcessing, CityData):
         self.checkISOCodes()
 
 class PopulationProcessing(ItemProcessing, CityData):
-    def __init__(self, config, siruta=None, census=None, year="2021", always=False):
+    def __init__(self, config, siruta=None, census=None, year: int=2021, always=False):
         super(PopulationProcessing, self).__init__(config, always)
         self._dataType = u"population"
         self.sirutaDb = siruta
         self.censusDb = census
-        self.year = year
+        self.year = self.validate_census(year)
 
-        if not self.validateCensus(year):
-            raise Exception(f"Invalid census year {year}")
        
-    def validateCensus(self, year):
+    def validate_census(self, year):
         year = int(year)
         if year in self.config["censuses"]:
-            return True
+            return year
         print(f"{year} was not a census year.")
-        return False
+        raise Exception(f"Invalid census year {year}")
 
     def addPopulation(self):
         try:
@@ -363,9 +361,9 @@ class PostCodeProcessing(ItemProcessing, CityData):
         if not codpPost:
             return
         if codpWD and codpPost != codpWD:
-            self.updateProperty(u"codp", {u"codp": unicode(codpPost)}, force=True)
+            self.updateProperty(u"codp", {u"codp": codpPost}, force=True)
         if not codpWD:
-            self.updateProperty(u"codp", {u"codp": unicode(codpPost)})
+            self.updateProperty(u"codp", {u"codp": codpPost})
 
     def doWork(self, page, item):
         self.setItem(item)
