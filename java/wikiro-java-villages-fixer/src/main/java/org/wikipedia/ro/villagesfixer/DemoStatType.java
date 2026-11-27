@@ -2,7 +2,7 @@ package org.wikipedia.ro.villagesfixer;
 
 public enum DemoStatType {
     ETNIC("etnică", "etnii", "etnie", "2.2.2"),
-    RELIGIOS("confesională", "religii", "religie", "2.4.2");
+    RELIGIOS("confesională", "confesiuni", "confesiune", "2.4.2");
 
     private String adjective;
     private String plural;

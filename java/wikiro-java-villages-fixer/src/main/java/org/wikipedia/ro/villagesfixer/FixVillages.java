@@ -41,6 +41,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -147,6 +148,8 @@ public class FixVillages {
     private static Pattern simpleRefPattern = Pattern.compile("\\<ref[^\\/\\>]*\\>([^\\<]+)\\</ref\\>");
     private static Pattern numberRangePattern = Pattern.compile("(\\d+)((?:[–\\-]|(?:&ndash;))(\\d+))?");
     private static Pattern ifPattern = Pattern.compile("\\{\\{\\s*#if");
+    private static final Pattern HTML_MARKUP_PATTERN =
+        Pattern.compile("<!--.*?-->|<\\s*/?\\s*[a-z][^>]*>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 
     private static Pattern DEMOGRAPHY_TEXT_PATTERN = Pattern.compile(
         "<div style=\"float:(?:left|right)\">\\s*\\{\\{Pie chart(.*?)</div>\\s*Conform (.*?)<ref name=\"insse_20\\d1_rel\">.*?</ref>",
@@ -205,6 +208,7 @@ public class FixVillages {
         }
 
         Wikibase dwiki = new Wikibase();
+        dwiki.setMaxLag(21);
         // Nothing is authenticated up front: each site logs in only when a write needs it, or when a read fails with an
         // authentication-related error.
         roAuth = new LazyAuth<>("ro.wikipedia", "WP_USER", "WP_PASS", rowiki, (w, user, pass) -> {
@@ -481,7 +485,8 @@ public class FixVillages {
 
                         for (String eachParam : initialTemplate.getParamNames()) {
                             String paramValue = initialTemplate.getParams().get(eachParam);
-                            if (CS.startsWithAny(eachParam, "comună", "oraș", "tip_subdiviziune", "nume_subdiviziune")
+                            if (CS.startsWithAny(eachParam, "comună", "oraș", "tip_subdiviziune", "nume_subdiviziune",
+                                "pushpin")
                                 || eachParam.matches("p?\\d+") || isBlank(paramValue)) {
                                 initialTemplate.removeParam(eachParam);
                             } else if (CI.equals("Infocaseta Așezare", initialTemplate.getTemplateTitle())) {
@@ -533,6 +538,8 @@ public class FixVillages {
 
                         }
                         removePopBlankParams(initialTemplate);
+                        removeMapParamsIfFromWikidata(communeWikibaseItem, initialTemplate);
+                        moveLocuitoriFieldToDemonim(initialTemplate);
                         initialTemplate.removeParam("populație");
                         initialTemplate.removeParam("recensământ");
                         initialTemplate.removeParam("populatie");
@@ -1216,8 +1223,8 @@ public class FixVillages {
             return;
         }
 
-        String caption = CS.replace(defaultIfEmpty(template.getParams().get("imagine_descriere"),
-            template.getParams().get("descriere")), "'''", "");
+        String caption = sanitizeWikidataCaption(CS.replace(defaultIfEmpty(template.getParams().get("imagine_descriere"),
+            template.getParams().get("descriere")), "'''", ""));
         if (isNotEmpty(caption) && !shownImageHasCaption) {
             wdAuth.authenticated().addQualifier(shownImageClaimId, "P2096", new LanguageString("ro", caption));
         }
@@ -1603,7 +1610,7 @@ public class FixVillages {
         nf.setMaximumFractionDigits(2);
 
         StringBuilder ethnChartBuilder =
-            new StringBuilder("{{Pie chart\n|thumb=left\n|caption=Componența ").append(demoType.getAdjective());
+            new StringBuilder("{{Pie chart\n|thumb=left\n|caption=").append(StringUtils.capitalize(demoType.getPlural()));
         if (StringUtils.isNotBlank(style)) {
             ethnChartBuilder.append("\n|style=").append(style);
         }
@@ -1652,6 +1659,98 @@ public class FixVillages {
         }
         ethnChartBuilder.append("}}");
         return ethnChartBuilder.toString();
+    }
+
+    /**
+     * Modul:InfoboxSettlement falls back to P242 when "hartă" is missing, so the parameter and the ones tweaking it
+     * (dimensiune_hartă, descriere_hartă) are redundant when it holds the same file as P242.
+     */
+    private static void removeMapParamsIfFromWikidata(Entity entity, WikiTemplate template)
+        throws IOException, WikibaseException {
+        // Only the unnumbered and the "1" variants are checked; "hartă2" and above are never removed
+        Map<String, Boolean> sameAsWikidataBySuffix = new LinkedHashMap<>();
+        Map<String, Claim> claimBySuffix = new HashMap<>();
+        for (String suffix : List.of("", "1")) {
+            String map = template.getParams().get("hartă" + suffix);
+            if (isBlank(map)) {
+                continue;
+            }
+            String mapName = trim(map).replaceFirst("(?i)^(fișier|file|image|imagine)\\s*:", "");
+            Optional<Claim> matchingClaim =
+                SetUtils.emptyIfNull(entity.getClaims().get(getWikibaseProperty("P242"))).stream()
+                    .filter(c -> c.getRank() != Rank.DEPRECATED)
+                    .filter(c -> c.getMainsnak().getData() instanceof CommonsMedia media
+                        && CS.equals(normalizeFileName(media.getFileName()), normalizeFileName(mapName)))
+                    .findFirst();
+            sameAsWikidataBySuffix.put(suffix, matchingClaim.isPresent());
+            matchingClaim.ifPresent(c -> claimBySuffix.put(suffix, c));
+        }
+        long matching = sameAsWikidataBySuffix.values().stream().filter(b -> b).count();
+        boolean bothPresent = sameAsWikidataBySuffix.size() == 2;
+        String keptSuffix = null;
+        if (bothPresent && matching == 1) {
+            keptSuffix = sameAsWikidataBySuffix.get("") ? "1" : "";
+            // Make room for the surviving map as "hartă2" by shifting the numbered maps from 2 up
+            Pattern numberedMapParam = Pattern.compile("(hartă|dimensiune_hartă|descriere_hartă)(\\d+)");
+            template.getParamNames().stream().map(numberedMapParam::matcher).filter(Matcher::matches)
+                .filter(m -> Integer.parseInt(m.group(2)) >= 2)
+                .sorted((a, b) -> Integer.parseInt(b.group(2)) - Integer.parseInt(a.group(2)))
+                .toList().forEach(m -> renameParam(template, m.group(0),
+                    m.group(1) + (Integer.parseInt(m.group(2)) + 1)));
+        }
+        for (Map.Entry<String, Boolean> each : sameAsWikidataBySuffix.entrySet()) {
+            if (each.getValue()) {
+                Claim mapClaim = claimBySuffix.get(each.getKey());
+                String caption =
+                    sanitizeWikidataCaption(template.getParams().get("descriere_hartă" + each.getKey()));
+                if (isNotEmpty(caption) && !hasRoCaption(mapClaim)) {
+                    wdAuth.authenticated().addQualifier(mapClaim.getId(), "P2096", new LanguageString("ro", caption));
+                }
+                template.removeParam("hartă" + each.getKey());
+                template.removeParam("dimensiune_hartă" + each.getKey());
+                template.removeParam("descriere_hartă" + each.getKey());
+            }
+        }
+        if (null != keptSuffix) {
+            for (String base : List.of("hartă", "dimensiune_hartă", "descriere_hartă")) {
+                renameParam(template, base + keptSuffix, base + "2");
+            }
+        }
+    }
+
+    static String sanitizeWikidataCaption(String caption) {
+        return trim(HTML_MARKUP_PATTERN.matcher(defaultString(caption)).replaceAll(""));
+    }
+
+    private static final Pattern LOCUITORI_LABEL =
+        Pattern.compile("(?i)\\s*(?:Locuitori|\\[\\[\\s*(?:[^\\]|]*\\|)?\\s*Locuitori\\s*\\]\\])\\s*");
+
+    /** Moves the value of a free field labelled "Locuitori" (plain or linked) to "demonim", dropping the label. */
+    private static void moveLocuitoriFieldToDemonim(WikiTemplate template) {
+        for (String nameParam : List.copyOf(template.getParamNames())) {
+            Matcher m = Pattern.compile("camp(\\d*)_gol_nume").matcher(nameParam);
+            if (!m.matches() || !LOCUITORI_LABEL.matcher(defaultString(template.getParams().get(nameParam))).matches()) {
+                continue;
+            }
+            String infoParam = "camp" + m.group(1) + "_gol_info";
+            String info = template.getParams().get(infoParam);
+            if (isNotBlank(info) && isNotBlank(template.getParams().get("demonim"))) {
+                continue;
+            }
+            if (isNotBlank(info)) {
+                template.setParam("demonim", trim(info));
+            }
+            template.removeParam(nameParam);
+            template.removeParam(infoParam);
+        }
+    }
+
+    private static void renameParam(WikiTemplate template, String from, String to) {
+        String value = template.getParams().get(from);
+        if (null != value) {
+            template.removeParam(from);
+            template.setParam(to, value);
+        }
     }
 
     private static void removePopBlankParams(WikiTemplate initialTemplate) {
@@ -1821,7 +1920,8 @@ public class FixVillages {
                 }
                 for (String eachParam : initialTemplate.getParamNames()) {
                     String paramValue = initialTemplate.getParams().get(eachParam);
-                    if (CS.startsWithAny(eachParam, "comună", "oraș", "tip_subdiviziune", "nume_subdiviziune")
+                    if (CS.startsWithAny(eachParam, "comună", "oraș", "tip_subdiviziune", "nume_subdiviziune",
+                                "pushpin")
                         || eachParam.matches("p?\\d+") || isBlank(paramValue)) {
                         initialTemplate.removeParam(eachParam);
                     } else if (CI.equals("Infocaseta Așezare", initialTemplate.getTemplateTitle())) {
@@ -1866,6 +1966,8 @@ public class FixVillages {
                     }
 
                 }
+                removeMapParamsIfFromWikidata(villageEntity, initialTemplate);
+                moveLocuitoriFieldToDemonim(initialTemplate);
             } else {
                 pageText = "{{Infocaseta Așezare}}" + pageText;
             }
