@@ -10,21 +10,30 @@ import java.io.PrintWriter;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryMXBean;
 import java.lang.management.MemoryUsage;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
+import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import javax.security.auth.login.FailedLoginException;
 import javax.security.auth.login.LoginException;
 
+import org.wikibase.Wikibase;
 import org.wikibase.WikibaseException;
 import org.wikibase.WikibasePropertyFactory;
 import org.wikibase.data.Claim;
 import org.wikibase.data.Entity;
 import org.wikibase.data.Item;
+import org.wikibase.data.LanguageString;
 import org.wikibase.data.Property;
+import org.wikibase.data.Rank;
 import org.wikibase.data.Sitelink;
+import org.wikibase.data.Snak;
+import org.wikibase.data.Time;
 import org.wikipedia.Wiki;
 import org.wikipedia.ro.model.WikiTemplate;
 import org.wikipedia.ro.parser.ParseResult;
@@ -32,6 +41,7 @@ import org.wikipedia.ro.parser.WikiTemplateParser;
 import org.wikipedia.ro.translit.IcuTransliterationService;
 import org.wikipedia.ro.utility.AbstractExecutable;
 import org.wikipedia.ro.utils.LinkUtils;
+import org.wikipedia.ro.utils.WikipediaPageCache;
 
 public class UkraineSettlementsUpdater extends AbstractExecutable {
 
@@ -54,8 +64,17 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     /** P138 = "named after" */
     private static final Property P138 = WikibasePropertyFactory.getWikibaseProperty("P138");
 
+    /** P1448 = "official name" */
+    private static final Property P1448 = WikibasePropertyFactory.getWikibaseProperty("P1448");
+
+    /** P582 = "end time" */
+    private static final Property P582 = WikibasePropertyFactory.getWikibaseProperty("P582");
+
     /** Q19356062 = "hromada of Ukraine" */
     private static final String HROMADA_QID = "Q19356062";
+
+    /** Q4100864 = "urban-type settlement" */
+    private static final String URBAN_TYPE_SETTLEMENT_QID = "Q4100864";
 
     /** Regions where the settlement's existing Romanian name/title predates the 2020 reform
      *  and must be kept as-is, instead of being replaced/renamed using the new raion/hromada. */
@@ -80,6 +99,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private static final Pattern UK_INFOBOX_HROMADA_PATTERN =
             Pattern.compile("\\|\\s*громада\\s*=\\s*\\[\\[([^|\\]]+)");
 
+    private static final Pattern WIKIDATA_AUTH_FAILURE_PATTERN = Pattern.compile(
+            "assert(?:user|bot)failed|not logged in|notloggedin|must be logged in|login required"
+                    + "|readapidenied|permissiondenied|permission denied|badtoken|invalid csrf"
+                    + "|HTTP (?:error )?(?:401|403)",
+            Pattern.CASE_INSENSITIVE);
+
     /** Infobox parameters removed from the kept infobox: geographical coordinates and the image */
     private static final String[] INFOBOX_PARAMS_TO_REMOVE =
             {"latd", "latm", "lats", "latNS", "longd", "longm", "longs", "longEV", "imagine"};
@@ -90,14 +115,50 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             "https://ro.wikipedia.org/w/index.php?title=Modul:Transliteration/langdata&action=raw";
 
     private static final int MEMORY_LOG_INTERVAL = 50;
+    private static final int API_MAX_LAG_SECONDS = 25;
 
     private IcuTransliterationService transliterationService;
     private Wiki ukWiki;
     private PrintWriter renamingsReport;
     private PrintWriter adminLinksReport;
     private PrintWriter hromadaMismatchReport;
+    private PrintWriter raionMismatchReport;
+    private PrintWriter oldNamesReport;
     private PrintWriter textChangesReport;
+    private final Set<String> loggedRaionMismatches = new LinkedHashSet<>();
+    private final Set<String> loggedRaionInteriorCircumflex = new LinkedHashSet<>();
+    private boolean wikidataLoggedIn;
     private final MemoryMXBean memoryBean = ManagementFactory.getMemoryMXBean();
+
+    @Override
+    protected void init() throws IOException, FailedLoginException {
+        wiki = Wiki.newSession("ro.wikipedia.org");
+        dwiki = new Wikibase();
+
+        wikiCreds = identifyCredentials("rowiki");
+        wiki.login(wikiCreds.username, wikiCreds.password);
+
+        wikipediaSetup();
+    }
+
+    private void wikipediaSetup() {
+        WikipediaPageCache.getInstance().registerReloginCallback(wiki, getReloginCallback());
+        wiki.setMarkBot(true);
+        dwiki.setMarkBot(true);
+        wiki.setMaxLag(API_MAX_LAG_SECONDS);
+        dwiki.setMaxLag(API_MAX_LAG_SECONDS);
+        wiki.setAssertionMode(Wiki.ASSERT_USER);
+        dwiki.setAssertionMode(Wiki.ASSERT_NONE);
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            if (wiki != null) {
+                wiki.logout();
+            }
+            if (wikidataLoggedIn) {
+                dwiki.logout();
+            }
+        }));
+    }
 
     @Override
     protected void execute() throws IOException, WikibaseException, LoginException {
@@ -107,6 +168,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         renamingsReport = new PrintWriter(new FileWriter("report-renamings.txt"), true);
         adminLinksReport = new PrintWriter(new FileWriter("report-admin-links.txt"), true);
         hromadaMismatchReport = new PrintWriter(new FileWriter("report-hromada-mismatch.txt"), true);
+        raionMismatchReport = new PrintWriter(new FileWriter("report-raion-mismatch.txt"), true);
+        oldNamesReport = new PrintWriter(new FileWriter("report-old-names.txt"), true);
         textChangesReport = new PrintWriter(new FileWriter("report-text-changes.txt"), true);
 
         try {
@@ -125,19 +188,23 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 for (String pattern : SETTLEMENT_CATEGORY_PATTERNS) {
                     String settlementCategory = String.format(pattern, regionName);
                     String settlementType = settlementTypeFromPattern(pattern);
+                    List<String> settlements;
                     try {
-                        List<String> settlements = wiki.getCategoryMembers(
-                                settlementCategory, Wiki.MAIN_NAMESPACE);
-                        for (String settlement : settlements) {
-                            processSettlement(settlement, regionName, settlementType);
-                            processedCount++;
-                            if (processedCount % MEMORY_LOG_INTERVAL == 0) {
-                                logMemoryUsage("After " + processedCount + " settlements");
-                            }
-                        }
+                        settlements = wiki.getCategoryMembers(settlementCategory, Wiki.MAIN_NAMESPACE);
                     } catch (IOException e) {
-                        System.err.println("Could not get members of " + settlementCategory
-                                + ": " + e.getMessage());
+                        System.err.println("Could not get members of " + settlementCategory + ": " + e);
+                        continue;
+                    }
+                    for (String settlement : settlements) {
+                        try {
+                            processSettlement(settlement, regionName, settlementType);
+                        } catch (IOException e) {
+                            System.err.println("Could not process settlement " + settlement + ": " + e);
+                        }
+                        processedCount++;
+                        if (processedCount % MEMORY_LOG_INTERVAL == 0) {
+                            logMemoryUsage("After " + processedCount + " settlements");
+                        }
                     }
                 }
             }
@@ -146,6 +213,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             renamingsReport.close();
             adminLinksReport.close();
             hromadaMismatchReport.close();
+            raionMismatchReport.close();
+            oldNamesReport.close();
             textChangesReport.close();
         }
     }
@@ -169,23 +238,20 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     }
 
     private void processSettlement(String pageName, String regionName, String settlementType)
-            throws IOException, LoginException {
+            throws IOException {
         Entity wdEntity = null;
         Entity hromadaEntity = null;
         Entity raionEntity = null;
-        boolean isHromadaCapital = false;
 
         try {
-            wdEntity = dwiki.getWikibaseItemBySiteAndTitle("rowiki", pageName);
+            wdEntity = readWikidata(() ->
+                    dwiki.getWikibaseItemBySiteAndTitle("rowiki", pageName));
             if (wdEntity != null) {
                 hromadaEntity = findHromada(wdEntity);
                 if (hromadaEntity == null) {
                     hromadaEntity = findHromadaFromUkWiki(wdEntity);
                 }
                 raionEntity = findAncestorEntityByLabel(wdEntity, "raion", 3);
-                if (hromadaEntity != null) {
-                    isHromadaCapital = isCapitalOf(hromadaEntity, wdEntity.getId());
-                }
             }
         } catch (WikibaseException e) {
             System.err.println("  Could not fetch Wikidata item for " + pageName
@@ -196,6 +262,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         // elsewhere the settlement is (re)named after a transliteration of its Ukrainian name.
         boolean useExistingRoName = SPECIAL_RO_NAME_REGIONS.contains(regionName);
         String settlementName = resolveSettlementName(pageName, wdEntity, useExistingRoName);
+        String oldNames = buildOldNamesParameters(wdEntity);
+        if (oldNames != null) {
+            oldNamesReport.println((wdEntity != null ? wdEntity.getId() : "?")
+                    + ": " + pageName + " -- new name=\"" + getPreferredUkrainianNames(wdEntity)
+                    + "\" -- " + oldNames);
+        }
 
         // Hromada QID and name
         String hromadaQid = hromadaEntity != null ? hromadaEntity.getId() : null;
@@ -203,24 +275,14 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
         // New raion QID and name
         String raionQid = raionEntity != null ? raionEntity.getId() : null;
-        String raionName = extractCleanName(raionEntity, "raion");
+        String raionName = computeRaionName(raionEntity, regionName);
 
         // --- Renamings report ---
-        if (!useExistingRoName && raionName != null) {
-            String proposedTitle = settlementName + ", " + raionName;
-            if (!proposedTitle.equals(pageName)) {
-                // Check if proposed title already exists (another settlement with same name in same raion)
-                // A target that merely redirects to the current page is safe to rename over.
-                boolean[] titleExists = wiki.exists(Collections.singletonList(proposedTitle));
-                if (titleExists[0] && !redirectsTo(proposedTitle, pageName)) {
-                    // Use hromada capital name as disambiguator
-                    String hromadaCapitalName = findHromadaCapitalName(hromadaEntity, regionName);
-                    if (hromadaCapitalName != null) {
-                        proposedTitle = settlementName + " (" + hromadaCapitalName + "), " + raionName;
-                    }
-                }
-            }
-            if (!proposedTitle.equals(pageName)) {
+        if (!useExistingRoName) {
+            boolean plainNamePreferred = "un oraș".equals(settlementType) || isUrbanTypeSettlement(wdEntity);
+            String proposedTitle = proposeTitle(pageName, settlementName, raionName,
+                    hromadaEntity, regionName, plainNamePreferred);
+            if (proposedTitle != null && !proposedTitle.equals(pageName)) {
                 StringBuilder renamingLine = new StringBuilder();
                 renamingLine.append(pageName).append(" --> ").append(proposedTitle);
                 // Check if the final proposed title already exists
@@ -255,7 +317,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         // Compose the new intro
         String newIntro = composeNewIntro(
                 settlementName, settlementType, hromadaQid, hromadaName,
-                raionQid, raionName, regionName, oldCommuneLink, oldRaionLink, wasOldResidence);
+                raionQid, raionName, regionName, oldCommuneLink, oldRaionLink, wasOldResidence,
+                oldNames);
 
         WikiTemplate infobox = parseLeadingInfobox(intro);
         String restOfArticle = extractRest(pageText);
@@ -271,6 +334,60 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         textChangesReport.println("TO:");
         textChangesReport.println(newArticleText);
         textChangesReport.println();
+    }
+
+    /**
+     * Picks the first free title among, in order: the plain name (only for cities and
+     * urban-type settlements), "name, raion", and "name (hromada capital), raion".
+     * A title is free if it does not exist or merely redirects to the current page.
+     * If none is free, the last candidate is returned (the caller flags it as EXISTS).
+     * Returns null if there is no candidate.
+     */
+    private String proposeTitle(String pageName, String settlementName, String raionName,
+            Entity hromadaEntity, String regionName, boolean plainNamePreferred) throws IOException {
+        String last = null;
+        if (plainNamePreferred) {
+            if (isFreeTitle(settlementName, pageName)) {
+                return settlementName;
+            }
+            last = settlementName;
+        }
+        if (raionName == null) {
+            return last;
+        }
+        String withRaion = settlementName + ", " + raionName;
+        if (isFreeTitle(withRaion, pageName)) {
+            return withRaion;
+        }
+        last = withRaion;
+        String hromadaCapitalName = findHromadaCapitalName(hromadaEntity, regionName);
+        if (hromadaCapitalName != null) {
+            last = settlementName + " (" + hromadaCapitalName + "), " + raionName;
+        }
+        return last;
+    }
+
+    private boolean isFreeTitle(String title, String pageName) throws IOException {
+        return title.equals(pageName)
+                || !wiki.exists(Collections.singletonList(title))[0]
+                || redirectsTo(title, pageName);
+    }
+
+    /** P31 includes Q4100864 = "urban-type settlement" */
+    private boolean isUrbanTypeSettlement(Entity entity) {
+        if (entity == null) {
+            return false;
+        }
+        Set<Claim> p31Claims = entity.getBestClaims(P31);
+        if (p31Claims != null) {
+            for (Claim claim : p31Claims) {
+                if (claim.getValue() instanceof Item item
+                        && URBAN_TYPE_SETTLEMENT_QID.equals(item.getEnt().getId())) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /** True if the existing page {@code title} resolves (via redirect) to {@code targetPage}. */
@@ -332,11 +449,16 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             String hromadaQid, String hromadaName,
             String raionQid, String raionName,
             String regionName,
-            String oldCommuneLink, String oldRaionLink, boolean wasOldResidence) {
+            String oldCommuneLink, String oldRaionLink, boolean wasOldResidence,
+            String oldNames) {
 
         StringBuilder sb = new StringBuilder();
         sb.append("'''").append(settlementName).append("'''");
-        sb.append(" ({{în limbi locale}})");
+        if (oldNames != null) {
+            sb.append(" {{Paranteză|{{în limbi locale}}|").append(oldNames).append("}}");
+        } else {
+            sb.append(" ({{în limbi locale}})");
+        }
         sb.append(" este ").append(settlementType).append(" din ");
 
         // Hromada
@@ -399,6 +521,195 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         }
         String roLabel = wdEntity.getLabels().get("ro");
         return roLabel != null ? roLabel : fallback;
+    }
+
+    /**
+     * Builds positional {{Paranteză}} parameters from historical Ukrainian P1448
+     * statements when a preferred current name is also present.
+     */
+    private String buildOldNamesParameters(Entity entity) {
+        if (entity == null) {
+            return null;
+        }
+        Set<Claim> officialNameClaims = entity.getClaims(P1448);
+        if (officialNameClaims == null) {
+            return null;
+        }
+
+        List<Claim> ukrainianClaims = officialNameClaims.stream()
+                .filter(claim -> claim.getValue() instanceof LanguageString name
+                        && "uk".equals(name.getLanguage()))
+                .sorted(Comparator.comparing(claim ->
+                        ((LanguageString) claim.getValue()).getText()))
+                .toList();
+        if (ukrainianClaims.size() < 2
+                || ukrainianClaims.stream().noneMatch(claim -> claim.getRank() == Rank.PREFERRED)) {
+            return null;
+        }
+        Set<String> currentNames = ukrainianClaims.stream()
+                .filter(claim -> claim.getRank() == Rank.PREFERRED)
+                .map(claim -> ((LanguageString) claim.getValue()).getText())
+                .map(String::trim)
+                .collect(java.util.stream.Collectors.toSet());
+
+        List<String> datedParameters = new ArrayList<>();
+        Set<String> undatedNames = new LinkedHashSet<>();
+        for (Claim claim : ukrainianClaims) {
+            if (claim.getRank() != Rank.NORMAL) {
+                continue;
+            }
+            String oldName = ((LanguageString) claim.getValue()).getText();
+            if (currentNames.contains(oldName.trim())) {
+                continue;
+            }
+            Set<Snak> endTimeQualifiers = claim.getQualifiers().get(P582);
+            if (endTimeQualifiers == null || endTimeQualifiers.isEmpty()) {
+                undatedNames.add(formatHistoricalName(oldName));
+                continue;
+            }
+            for (Snak qualifier : endTimeQualifiers) {
+                if (qualifier.getData() instanceof Time endTime) {
+                    datedParameters.add("până în " + endTime.getYear() + ", "
+                            + formatHistoricalName(oldName));
+                }
+            }
+        }
+        Collections.sort(datedParameters);
+
+        List<String> parameters = new ArrayList<>(datedParameters);
+        if (!undatedNames.isEmpty()) {
+            parameters.add("în trecut, " + String.join(", ", undatedNames));
+        }
+        return parameters.isEmpty() ? null : String.join("|", parameters);
+    }
+
+    private static String formatHistoricalName(String oldName) {
+        return "{{langx|uk|" + oldName + "}}, transliterat {{Transliterează|"
+                + oldName + "|uk}}";
+    }
+
+    private static String getPreferredUkrainianNames(Entity entity) {
+        if (entity == null) {
+            return "";
+        }
+        Set<Claim> officialNameClaims = entity.getClaims(P1448);
+        if (officialNameClaims == null) {
+            return "";
+        }
+        return officialNameClaims.stream()
+                .filter(claim -> claim.getRank() == Rank.PREFERRED
+                        && claim.getValue() instanceof LanguageString name
+                        && "uk".equals(name.getLanguage()))
+                .map(claim -> ((LanguageString) claim.getValue()).getText())
+                .distinct()
+                .sorted()
+                .collect(java.util.stream.Collectors.joining(", "));
+    }
+
+    /**
+     * Resolves a raion name from P138 or its capital outside the three special regions.
+     * Special regions keep their existing Romanian name and are checked for internal î.
+     */
+    private String computeRaionName(Entity raionEntity, String regionName) {
+        if (raionEntity == null) {
+            return null;
+        }
+        String existingName = extractCleanName(raionEntity, "raion");
+        if (SPECIAL_RO_NAME_REGIONS.contains(regionName)) {
+            String romanianName = extractCleanRomanianName(raionEntity, "raion");
+            logRaionWithInteriorCircumflex(raionEntity, regionName, romanianName);
+            return existingName;
+        }
+
+        String calculatedName = findRaionNamingName(raionEntity, regionName);
+        if (calculatedName == null) {
+            calculatedName = transliterateRaionLabel(raionEntity);
+        }
+        if (calculatedName == null) {
+            return existingName;
+        }
+
+        String transliteratedRaionName = transliterateRaionLabel(raionEntity);
+        if (transliteratedRaionName != null
+                && haveDifferentThreeLetterPrefix(transliteratedRaionName, calculatedName)
+                && loggedRaionMismatches.add(raionEntity.getId())) {
+            raionMismatchReport.println(raionEntity.getId()
+                    + " (" + regionName + "): raion name=\"" + transliteratedRaionName
+                    + "\" vs calculated name=\"" + calculatedName + "\"");
+        }
+        return calculatedName;
+    }
+
+    private String findRaionNamingName(Entity raionEntity, String regionName) {
+        Set<Claim> namedAfterClaims = raionEntity.getBestClaims(P138);
+        if (namedAfterClaims != null) {
+            for (Claim claim : namedAfterClaims) {
+                if (!(claim.getValue() instanceof Item namedAfterItem)) {
+                    continue;
+                }
+                try {
+                    Entity namingEntity = readWikidata(
+                            () -> dwiki.getWikibaseItemById(namedAfterItem.getEnt()));
+                    String name = resolveEntityDisplayName(namingEntity, regionName);
+                    if (name != null) {
+                        return name;
+                    }
+                } catch (Exception e) {
+                    System.err.println("  Could not fetch P138 (named after) value for raion "
+                            + raionEntity.getId() + ": " + e.getMessage());
+                }
+            }
+        }
+        return findHromadaCapitalName(raionEntity, regionName);
+    }
+
+    private String transliterateRaionLabel(Entity raionEntity) {
+        String ukLabel = raionEntity.getLabels().get("uk");
+        if (ukLabel == null) {
+            return null;
+        }
+        String cleaned = substringBefore(ukLabel, ",").trim();
+        String lower = cleaned.toLowerCase();
+        if (lower.startsWith("район ")) {
+            cleaned = cleaned.substring("район ".length());
+        } else if (lower.endsWith(" район")) {
+            cleaned = cleaned.substring(0, cleaned.length() - " район".length());
+        }
+        return trimToNull(transliterationService.transliterate(cleaned, "uk"));
+    }
+
+    private static String extractCleanRomanianName(Entity entity, String keyword) {
+        String label = entity != null ? entity.getLabels().get("ro") : null;
+        if (label == null) {
+            return null;
+        }
+        String cleaned = label.replaceFirst("(?i)^\\S*" + keyword + "\\S*\\s+", "");
+        cleaned = cleaned.replaceFirst("(?i)\\s+\\S*" + keyword + "\\S*$", "");
+        return trimToNull(substringBefore(cleaned, ",").trim());
+    }
+
+    private void logRaionWithInteriorCircumflex(Entity raionEntity, String regionName, String raionName) {
+        if (raionName == null || !raionName.toLowerCase().contains("î")
+                || loggedRaionInteriorCircumflex.contains(raionEntity.getId())) {
+            return;
+        }
+        String lower = raionName.toLowerCase();
+        boolean interior = false;
+        for (int index = 1; index < lower.length() - 1; index++) {
+            if (lower.charAt(index) == 'î') {
+                interior = true;
+                break;
+            }
+        }
+        if (interior && loggedRaionInteriorCircumflex.add(raionEntity.getId())) {
+            raionMismatchReport.println(raionEntity.getId()
+                    + " (" + regionName + "): Romanian raion name has interior î=\"" + raionName + "\"");
+        }
+    }
+
+    private static boolean haveDifferentThreeLetterPrefix(String first, String second) {
+        return first.length() >= 3 && second.length() >= 3
+                && !first.substring(0, 3).equalsIgnoreCase(second.substring(0, 3));
     }
 
     /**
@@ -588,7 +899,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     continue;
                 }
                 try {
-                    Entity namedAfterEntity = dwiki.getWikibaseItemById(namedAfterItem.getEnt());
+                    Entity namedAfterEntity = readWikidata(
+                            () -> dwiki.getWikibaseItemById(namedAfterItem.getEnt()));
                     String resolved = resolveEntityDisplayName(namedAfterEntity, regionName);
                     if (resolved != null) {
                         return resolved;
@@ -620,7 +932,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 continue;
             }
             try {
-                Entity capitalEntity = dwiki.getWikibaseItemById(capitalItem.getEnt());
+                Entity capitalEntity = readWikidata(
+                        () -> dwiki.getWikibaseItemById(capitalItem.getEnt()));
                 String resolved = resolveEntityDisplayName(capitalEntity, regionName);
                 if (resolved != null) {
                     return resolved;
@@ -674,7 +987,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             if (!(claim.getValue() instanceof Item itemValue)) {
                 continue;
             }
-            Entity adminEntity = dwiki.getWikibaseItemById(itemValue.getEnt());
+            Entity adminEntity = readWikidata(
+                    () -> dwiki.getWikibaseItemById(itemValue.getEnt()));
             if (adminEntity == null) {
                 continue;
             }
@@ -705,7 +1019,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             if (!(claim.getValue() instanceof Item itemValue)) {
                 continue;
             }
-            Entity adminEntity = dwiki.getWikibaseItemById(itemValue.getEnt());
+            Entity adminEntity = readWikidata(
+                    () -> dwiki.getWikibaseItemById(itemValue.getEnt()));
             if (adminEntity == null) {
                 continue;
             }
@@ -719,7 +1034,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     if (!(parentClaim.getValue() instanceof Item parentItem)) {
                         continue;
                     }
-                    Entity parentEntity = dwiki.getWikibaseItemById(parentItem.getEnt());
+                    Entity parentEntity = readWikidata(
+                            () -> dwiki.getWikibaseItemById(parentItem.getEnt()));
                     if (parentEntity != null && isHromada(parentEntity)) {
                         return parentEntity;
                     }
@@ -751,7 +1067,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         }
         String hromadaUkTitle = m.group(1).trim();
         try {
-            Entity hromadaEntity = dwiki.getWikibaseItemBySiteAndTitle("ukwiki", hromadaUkTitle);
+            Entity hromadaEntity = readWikidata(
+                    () -> dwiki.getWikibaseItemBySiteAndTitle("ukwiki", hromadaUkTitle));
             if (hromadaEntity != null) {
                 return hromadaEntity;
             }
@@ -780,18 +1097,54 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         return ukLabel != null && ukLabel.toLowerCase().contains("громад");
     }
 
-    private boolean isCapitalOf(Entity hromadaEntity, String settlementQid) {
-        Set<Claim> p36Claims = hromadaEntity.getBestClaims(P36);
-        if (p36Claims == null || settlementQid == null) {
-            return false;
+    @FunctionalInterface
+    private interface WikidataOperation<T> {
+        T execute() throws IOException, WikibaseException;
+    }
+
+    private <T> T readWikidata(WikidataOperation<T> operation) throws IOException, WikibaseException {
+        try {
+            return operation.execute();
+        } catch (IOException | WikibaseException e) {
+            if (!isAuthenticationRequired(e)) {
+                throw e;
+            }
+        } catch (AssertionError e) {
+            if (!isAuthenticationRequired(e)) {
+                throw e;
+            }
         }
-        for (Claim claim : p36Claims) {
-            if (claim.getValue() instanceof Item item
-                    && settlementQid.equals(item.getEnt().getId())) {
+
+        loginToWikidata();
+        return operation.execute();
+    }
+
+    private static boolean isAuthenticationRequired(Throwable throwable) {
+        for (Throwable current = throwable; current != null; current = current.getCause()) {
+            String message = current.getMessage();
+            if (message != null && WIKIDATA_AUTH_FAILURE_PATTERN.matcher(message).find()) {
                 return true;
             }
         }
         return false;
+    }
+
+    private void loginToWikidata() throws IOException, WikibaseException {
+        if (dwikiCreds == null) {
+            dwikiCreds = identifyCredentials("dwiki");
+        }
+        int assertionMode = dwiki.getAssertionMode();
+        dwiki.setAssertionMode(Wiki.ASSERT_NONE);
+        try {
+            try {
+                dwiki.loginWithCredentials(dwikiCreds.username, dwikiCreds.password);
+            } catch (FailedLoginException e) {
+                throw new WikibaseException("Could not authenticate to Wikidata", e);
+            }
+            wikidataLoggedIn = true;
+        } finally {
+            dwiki.setAssertionMode(assertionMode);
+        }
     }
 
     private void logMemoryUsage(String label) {
