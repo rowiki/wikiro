@@ -16,7 +16,7 @@
     <dependency>
       <groupId>io.github.andreistroe</groupId>
       <artifactId>icu4j-wikipedia-translit-core</artifactId>
-      <version>1.0.0</version>
+      <version>1.0.2</version>
     </dependency>
     <dependency>
       <groupId>org.wikipedia.ro.java</groupId>
