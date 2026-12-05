@@ -10,6 +10,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -56,9 +57,14 @@ public class TranslationManager extends AbstractExecutable {
 
     private static final String BOT_NAME = "Slartibot";
     private static final String BOT_HANDLER_NAME = "SlartibartfastT";
+    private static final String IN_DEVELOPMENT_CATEGORY = "Categorie:Pagini în curs de dezvoltare";
+    private static final String MANUAL_TRANSLATIONS_PAGE =
+        "Utilizator:%s/traduceri-de-prelucrat".formatted(BOT_NAME);
+    private static final Pattern PRE_BLOCK_PATTERN = Pattern.compile("(?s)(<pre>)(.*?)(</pre>)");
 
     Pattern commentPattern = Pattern.compile("\\[\\[:(\\w+):Special:Redirect/revision/(\\d+)\\|([^\\]]+)\\]\\]");
     Pattern translPagePattern = Pattern.compile("\\{\\{\\s*[Pp]agină[_\\s]tradusă");
+    private final Map<String, String> deferredTranslations = new LinkedHashMap<>();
 
     @Override
     protected void execute() throws IOException, WikibaseException, LoginException {
@@ -66,6 +72,7 @@ public class TranslationManager extends AbstractExecutable {
         if (null == wiki.getCurrentUser() || null == dwiki.getCurrentUser()) {
             throw new FailedLoginException("Not authenticated on wiki and/or dwiki; aborting to avoid unauthenticated edits");
         }
+        deferredTranslations.clear();
         wiki.setAssertionMode(Wiki.ASSERT_USER);
         dwiki.setAssertionMode(Wiki.ASSERT_USER);
 
@@ -160,6 +167,10 @@ public class TranslationManager extends AbstractExecutable {
                     continue;
                 }
                 try {
+                    if (isPageInDevelopment(eachNewPageLink)) {
+                        LOG.info("Skipping redundant Ill cleanup in {}: page is still in development", eachNewPageLink);
+                        continue;
+                    }
                     String notReplacedText = WikipediaPageCache.getInstance().getPageText(wiki, eachNewPageLink);
                     if (null == notReplacedText) {
                         // Page may have been deleted/moved since whatLinksHere was queried, or its info failed to load
@@ -239,6 +250,7 @@ public class TranslationManager extends AbstractExecutable {
         }
 
         BatchTranslationProcessingStatus processManualCallsStatus = processManualCalls();
+        enqueueDeferredTranslations();
         if (processManualCallsStatus.getProcessingFailures().size()
             + processManualCallsStatus.getSuccessfulProcessings().size() > 0) {
             msg.append("\n== Starea procesării manuale a paginilor traduse ==\n");
@@ -264,7 +276,7 @@ public class TranslationManager extends AbstractExecutable {
     public BatchTranslationProcessingStatus processManualCalls() throws IOException {
         BatchTranslationProcessingStatus status = new BatchTranslationProcessingStatus();
         String manuallyProcessedTranslationsPage =
-            WikipediaPageCache.getInstance().getPageText(wiki, "Utilizator:%s/traduceri-de-prelucrat".formatted(BOT_NAME));
+            WikipediaPageCache.getInstance().getPageText(wiki, MANUAL_TRANSLATIONS_PAGE);
         // Read the list of page titles
         List<String> pageTitles = manuallyProcessedTranslationsPage.lines().map(String::trim).filter(line -> !line.isEmpty())
             .filter(line -> !line.startsWith("{")).filter(line -> !line.startsWith("<")).collect(Collectors.toList());
@@ -276,6 +288,11 @@ public class TranslationManager extends AbstractExecutable {
                 String[] parts = pageTitleLine.split("\\|", 2);
                 String pageTitle = parts[0].trim();
                 String srcLang = parts.length > 1 ? parts[1].trim() : "en";
+                if (isPageInDevelopment(pageTitle)) {
+                    LOG.info("Keeping {} in the manual processing list: page is still in development", pageTitle);
+                    linesKept.add(pageTitleLine);
+                    continue;
+                }
                 Wiki srcWiki = Wiki.newSession(srcLang + ".wikipedia.org");
 
                 // Read the page text
@@ -328,10 +345,11 @@ public class TranslationManager extends AbstractExecutable {
             manuallyProcessedTranslationsPage.replaceAll("(?s)<pre>.*?</pre>", Matcher.quoteReplacement(replacement));
 
         try {
-            wikiEditWithRetry("Utilizator:%s/traduceri-de-prelucrat".formatted(BOT_NAME), updatedPage,
-                "Robot: actualizat lista de traduceri de prelucrat manual");
-        } catch (TimeoutException e) {
+            WikipediaPageCache.getInstance().savePage(wiki, MANUAL_TRANSLATIONS_PAGE, updatedPage,
+                "Robot: actualizat lista de traduceri de prelucrat manual", getReloginCallback());
+        } catch (RuntimeException e) {
             LOG.error("Failed to update the manual processing list page", e);
+            throw e;
         }
 
         return status;
@@ -354,45 +372,49 @@ public class TranslationManager extends AbstractExecutable {
 
                 List<String> opsDone = new ArrayList<String>();
                 try {
-                    String notReplacedText = wiki.getPageText(List.of(newPage)).stream().findFirst().orElse("");
-                    ReplaceCrossLinkWithIll rcl =
-                        new ReplaceCrossLinkWithIll(wiki, Wiki.newSession(lang + ".wikipedia.org"), dwiki, newPage);
-                    ExecutorService executor = Executors.newSingleThreadExecutor();
-                    Future<String> future = executor.submit(() -> rcl.execute());
-                    String replacedText;
-                    try {
-                        replacedText = future.get(5, TimeUnit.MINUTES); // 10 seconds timeout
-                    } catch (TimeoutException e) {
-                        future.cancel(true); // Interrupt the task
-                        throw e;
-                    } finally {
-                        executor.shutdownNow();
-                    }
-                    if (!replacedText.equals(notReplacedText)) {
-                        opsDone.add("înlocuit legături roșii sau spre alte wikiuri cu Ill");
-                    }
+                    if (isPageInDevelopment(newPage)) {
+                        deferTranslation(newPage, lang);
+                    } else {
+                        String notReplacedText = wiki.getPageText(List.of(newPage)).stream().findFirst().orElse("");
+                        ReplaceCrossLinkWithIll rcl =
+                            new ReplaceCrossLinkWithIll(wiki, Wiki.newSession(lang + ".wikipedia.org"), dwiki, newPage);
+                        ExecutorService executor = Executors.newSingleThreadExecutor();
+                        Future<String> future = executor.submit(() -> rcl.execute());
+                        String replacedText;
+                        try {
+                            replacedText = future.get(5, TimeUnit.MINUTES);
+                        } catch (TimeoutException e) {
+                            future.cancel(true);
+                            throw e;
+                        } finally {
+                            executor.shutdownNow();
+                        }
+                        if (!replacedText.equals(notReplacedText)) {
+                            opsDone.add("înlocuit legături roșii sau spre alte wikiuri cu Ill");
+                        }
 
-                    ReindexFootnotes rfn =
-                        new ReindexFootnotes(wiki, Wiki.newSession(lang + ".wikipedia.org"), dwiki, newPage);
-                    executor = Executors.newSingleThreadExecutor();
-                    Future<String> rfnFuture = executor.submit(() -> rfn.processText(replacedText));
-                    String reindexedFnText;
-                    try {
-                        reindexedFnText = rfnFuture.get(5, TimeUnit.MINUTES);
-                    } catch (TimeoutException e) {
-                        rfnFuture.cancel(true);
-                        throw e;
-                    } finally {
-                        executor.shutdownNow();
-                    }
+                        ReindexFootnotes rfn =
+                            new ReindexFootnotes(wiki, Wiki.newSession(lang + ".wikipedia.org"), dwiki, newPage);
+                        executor = Executors.newSingleThreadExecutor();
+                        Future<String> rfnFuture = executor.submit(() -> rfn.processText(replacedText));
+                        String reindexedFnText;
+                        try {
+                            reindexedFnText = rfnFuture.get(5, TimeUnit.MINUTES);
+                        } catch (TimeoutException e) {
+                            rfnFuture.cancel(true);
+                            throw e;
+                        } finally {
+                            executor.shutdownNow();
+                        }
 
-                    if (!CS.equals(reindexedFnText, replacedText)) {
-                        opsDone.add("reindexat note de subsol");
-                    }
+                        if (!CS.equals(reindexedFnText, replacedText)) {
+                            opsDone.add("reindexat note de subsol");
+                        }
 
-                    if (!opsDone.isEmpty()) {
-                        WikipediaPageCache.getInstance().savePage(wiki, newPage, reindexedFnText,
-                            "Robot: " + opsDone.stream().collect(Collectors.joining("; ")), getReloginCallback());
+                        if (!opsDone.isEmpty()) {
+                            WikipediaPageCache.getInstance().savePage(wiki, newPage, reindexedFnText,
+                                "Robot: " + opsDone.stream().collect(Collectors.joining("; ")), getReloginCallback());
+                        }
                     }
                     status.addSuccessfulProcessing(newPage);
                 } catch (Throwable e) {
@@ -427,6 +449,68 @@ public class TranslationManager extends AbstractExecutable {
 
         }
         return status;
+    }
+
+    private boolean isPageInDevelopment(String pageTitle) throws IOException {
+        List<String> categories =
+            wiki.getCategories(List.of(pageTitle), wiki.new RequestHelper(), false).stream().findFirst()
+                .orElse(List.of());
+        return isPageInDevelopment(categories);
+    }
+
+    static boolean isPageInDevelopment(List<String> categories) {
+        return categories.stream().anyMatch(IN_DEVELOPMENT_CATEGORY::equals);
+    }
+
+    private void deferTranslation(String pageTitle, String languageCode) {
+        deferredTranslations.putIfAbsent(pageTitle, languageCode);
+    }
+
+    private void enqueueDeferredTranslations() {
+        if (deferredTranslations.isEmpty()) {
+            return;
+        }
+        String manualTranslationsPage =
+            WikipediaPageCache.getInstance().getPageText(wiki, MANUAL_TRANSLATIONS_PAGE);
+        String updatedPage = manualTranslationsPage;
+        for (Entry<String, String> deferredTranslation : deferredTranslations.entrySet()) {
+            updatedPage =
+                addDeferredTranslation(updatedPage, deferredTranslation.getKey(), deferredTranslation.getValue());
+        }
+        if (!manualTranslationsPage.equals(updatedPage)) {
+            try {
+                WikipediaPageCache.getInstance().savePage(wiki, MANUAL_TRANSLATIONS_PAGE, updatedPage,
+                    "Robot: adăugate traduceri de prelucrat ulterior", getReloginCallback());
+            } catch (RuntimeException e) {
+                LOG.error("Failed to enqueue deferred translations", e);
+                throw e;
+            }
+        }
+    }
+
+    static String addDeferredTranslation(String pageText, String pageTitle, String languageCode) {
+        Matcher preMatcher = PRE_BLOCK_PATTERN.matcher(pageText);
+        if (!preMatcher.find()) {
+            throw new IllegalArgumentException("Manual translations page does not contain a <pre> block");
+        }
+
+        String entries = preMatcher.group(2);
+        boolean alreadyDeferred = entries.lines().map(String::trim).filter(line -> !line.isEmpty())
+            .anyMatch(line -> line.split("\\|", 2)[0].trim().equals(pageTitle));
+        if (alreadyDeferred) {
+            return pageText;
+        }
+
+        String entry = pageTitle + "|" + languageCode;
+        String updatedEntries;
+        if (entries.isBlank()) {
+            updatedEntries = "\n" + entry + "\n";
+        } else {
+            updatedEntries = entries.stripTrailing() + "\n" + entry + "\n";
+        }
+        String replacement =
+            preMatcher.group(1) + updatedEntries + preMatcher.group(3);
+        return preMatcher.replaceFirst(Matcher.quoteReplacement(replacement));
     }
 
     private String getExceptionDescriptor(Throwable e) {
