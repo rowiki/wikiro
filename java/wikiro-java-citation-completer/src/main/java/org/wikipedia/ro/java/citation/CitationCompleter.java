@@ -37,6 +37,7 @@ public class CitationCompleter extends AbstractExecutable
 
     private static final String BOT_NAME = "Slartibot";
     private static final String BOT_HANDLER_NAME = "SlartibartfastT";
+    private static final String IN_DEVELOPMENT_CATEGORY = "Categorie:Pagini în curs de dezvoltare";
 
     public static final Pattern REF_URL_PATTERN = Pattern
         .compile("\\<ref\\s*(\\sname\\=(?:\\\"[^\\\"]+\\\"|\\w+))?\\>\\s*(((http|https)://)(www.)?[a-zA-Z0-9@:%._\\+~#?&//=]{2,256}\\.[a-z]{2,6}\\b([-a-zA-Z0-9@:%._\\\\+~#?&//=]*))</ref>");
@@ -59,7 +60,23 @@ public class CitationCompleter extends AbstractExecutable
         final Set<String> pageTitles = new LinkedHashSet<>();
 
         wiki.getRevisions(revIds).stream().filter(Objects::nonNull).map(Revision::getTitle).forEach(pageTitles::add);
-        ArrayList<String> pageTitlesList = new ArrayList<>(pageTitles);
+        List<String> pageTitlesList = new ArrayList<>(pageTitles);
+        List<List<String>> pageCategories = wiki.getCategories(pageTitlesList, null, false);
+        List<String> pagesToProcess = new ArrayList<>();
+        for (int i = 0; i < pageTitlesList.size(); i++)
+        {
+            String pageTitle = pageTitlesList.get(i);
+            boolean inDevelopment = isPageInDevelopment(pageCategories.get(i));
+            if (inDevelopment)
+            {
+                LOG.info("Skipping citation completion for {}: page is still in development", pageTitle);
+            }
+            else
+            {
+                pagesToProcess.add(pageTitle);
+            }
+        }
+        pageTitlesList = pagesToProcess;
         List<String> pageTexts = WikipediaPageCache.getInstance().getPageTexts(wiki, pageTitlesList.toArray(String[]::new));
         Map<String, String> pagesTitlesAndTexts = new LinkedHashMap<>();
 
@@ -117,6 +134,11 @@ public class CitationCompleter extends AbstractExecutable
             }
         }
         wiki.edit("Utilizator:%s/dată-vizitare-pagini-editate".formatted(BOT_NAME), now.toString(), "Robot: actualizare dată vizitare pagini editate");
+    }
+
+    static boolean isPageInDevelopment(List<String> categories)
+    {
+        return categories.stream().anyMatch(IN_DEVELOPMENT_CATEGORY::equals);
     }
 
     private LocalDate findLastVisit() throws IOException
