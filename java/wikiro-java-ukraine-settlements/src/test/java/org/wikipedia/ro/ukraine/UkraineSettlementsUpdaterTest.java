@@ -5,16 +5,20 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.ArgumentMatchers.any;
 
 import java.util.List;
 import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.Test;
+import org.wikipedia.ro.translit.IcuTransliterationService;
 import org.wikibase.data.Claim;
 import org.wikibase.data.Entity;
 import org.wikibase.data.Item;
 import org.wikibase.data.Property;
+import org.wikibase.data.Rank;
 import org.wikibase.Wikibase;
 import org.wikipedia.Wiki;
 
@@ -81,6 +85,26 @@ class UkraineSettlementsUpdaterTest {
         assertEquals("'''Monastîrîșce'''", historical.name());
         assertEquals(" în [[regiunea Cerkasî]], [[Ucraina]]", historical.remainder());
         assertTrue(historical.trailingText().contains("Reședința sa este"));
+    }
+
+    @Test
+    void recognizesOldRaionIntroWithIndependentCapital() {
+        String intro = "{{Infocaseta Așezare}}\n\n"
+                + "'''Kaniv''' (în {{uk|Канівський район|Kanivskîi raion}}) este un "
+                + "[[Raioanele Ucrainei|raion]] în [[Regiunea Cerkasî|regiunea Cerkasî]], "
+                + "[[Ucraina]]. Reședința sa este orașul regional [[Kaniv|Kaniv]], "
+                + "care nu aparține raionului.";
+
+        UkraineSettlementsUpdater.LeadParagraph paragraph =
+                UkraineSettlementsUpdater.findLeadParagraph(intro, "un raion");
+        UkraineSettlementsUpdater.HistoricalName historical =
+                UkraineSettlementsUpdater.parseHistoricalName(paragraph.text(), "un raion");
+
+        String trailing = historical.trailingText()
+                .replace("Reședința sa este", "Reședința sa era")
+                .replace("care nu aparține raionului", "care nu aparținea raionului");
+        assertTrue(trailing.contains("Reședința sa era orașul regional"));
+        assertTrue(trailing.contains("care nu aparținea raionului"));
     }
 
     @Test
@@ -153,10 +177,55 @@ class UkraineSettlementsUpdaterTest {
         assertFalse(UkraineSettlementsUpdater.isFormerDistrict(modernDistrict));
     }
 
+    @Test
+    void resolvesHromadaNameFromCapitalInsteadOfRaionParent() throws Exception {
+        Entity hromada = new Entity("Q28546697");
+        hromada.addLabel("uk", "Стеблівська селищна громада");
+        hromada.addLabel("ro", "Zvenâhorodskâi raion");
+        addItemClaim(hromada, "P36", "Q1026920");
+        addItemClaim(hromada, "P131", "Q999999");
+
+        Entity capital = new Entity("Q1026920");
+        capital.addLabel("uk", "Стеблів");
+        Entity raion = new Entity("Q999999");
+        raion.addLabel("uk", "Звенигородський район");
+
+        Wikibase wikidata = mock(Wikibase.class);
+        when(wikidata.getWikibaseItemById(any(Entity.class))).thenAnswer(invocation -> {
+            Entity requested = invocation.getArgument(0);
+            return switch (requested.getId()) {
+                case "Q1026920" -> capital;
+                case "Q999999" -> raion;
+                default -> null;
+            };
+        });
+        IcuTransliterationService transliteration = mock(IcuTransliterationService.class);
+        when(transliteration.transliterate("Стеблів", "uk")).thenReturn("Stebliv");
+        when(transliteration.transliterate("Звенигородський район", "uk"))
+                .thenReturn("Zvenyhorodskyi raion");
+
+        TestableUpdater updater = new TestableUpdater();
+        updater.setServices(mock(Wiki.class), wikidata);
+        updater.setTransliterationService(transliteration);
+
+        assertEquals("Stebliv", updater.resolveNewHromadaName(hromada));
+    }
+
+    private static void addItemClaim(Entity entity, String propertyId, String targetId) {
+        Property property = new Property(propertyId);
+        Claim claim = new Claim(property, new Item(new Entity(targetId)));
+        claim.setRank(Rank.NORMAL);
+        entity.addClaim(property, claim);
+    }
+
     private static final class TestableUpdater extends UkraineSettlementsUpdater {
         private void setServices(Wiki wiki, Wikibase wikidata) {
             this.wiki = wiki;
             this.dwiki = wikidata;
+        }
+
+        private void setTransliterationService(IcuTransliterationService service) {
+            this.transliterationService = service;
         }
     }
 }
