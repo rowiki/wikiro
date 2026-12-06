@@ -1613,15 +1613,20 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     }
 
     private static String formatNewHromadas(OldCommuneData commune) {
-        List<String> names = commune.hromadas.values().stream()
-                .map(HromadaData::name)
-                .map(UkraineSettlementsUpdater::extractHromadaProperName)
+        List<String> links = commune.hromadas.values().stream()
+                .sorted(Comparator.comparing(
+                        hromada -> extractHromadaProperName(hromada.name()),
+                        ROMANIAN_COLLATOR))
+                .map(hromada -> "{{Ill-wd|" + hromada.entity().getId()
+                        + "|3=hromadei " + extractHromadaProperName(hromada.name()) + "}}")
                 .distinct()
-                .sorted()
                 .toList();
-        return names.size() == 1
-                ? "hromadei " + names.get(0)
-                : "hromadelor " + joinWithAnd(names);
+        if (links.size() == 1) {
+            return links.get(0);
+        }
+        return "hromadelor " + joinWithAnd(links.stream()
+                .map(link -> link.replace("|3=hromadei ", "|3="))
+                .toList());
     }
 
     static String extractHromadaProperName(String label) {
