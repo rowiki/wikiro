@@ -50,27 +50,36 @@ public abstract class AbstractExecutable {
         return credentials;
     }
 
+    /** Subclasses that only read from Wikidata should override this to return false. */
+    protected boolean requiresWikidataLogin() {
+        return true;
+    }
+
     protected void init() throws FailedLoginException, IOException {
         wiki = Wiki.newSession("ro.wikipedia.org");
         dwiki = new Wikibase();
 
         wikiCreds = identifyCredentials("rowiki");
         wiki.login(wikiCreds.username, wikiCreds.password);
-        dwikiCreds = identifyCredentials("dwiki");
-        dwiki.loginWithCredentials(dwikiCreds.username, dwikiCreds.password);
+        if (requiresWikidataLogin()) {
+            dwikiCreds = identifyCredentials("dwiki");
+            dwiki.loginWithCredentials(dwikiCreds.username, dwikiCreds.password);
+        }
         // Let cached read operations (page info/exists/text) relogin with the cached credentials too
         WikipediaPageCache.getInstance().registerReloginCallback(wiki, getReloginCallback());
         wiki.setMarkBot(true);
-        dwiki.setMarkBot(true);
         // Make the API itself reject any edit made under a dropped/unauthenticated session
         wiki.setAssertionMode(Wiki.ASSERT_USER);
-        dwiki.setAssertionMode(Wiki.ASSERT_USER);
+        if (requiresWikidataLogin()) {
+            dwiki.setMarkBot(true);
+            dwiki.setAssertionMode(Wiki.ASSERT_USER);
+        }
         
         Runtime.getRuntime().addShutdownHook(new Thread() {
             @Override
             public void run() {
                 if (null != wiki) wiki.logout();
-                if (null != dwiki) dwiki.logout();
+                if (null != dwiki && requiresWikidataLogin()) dwiki.logout();
             }
         });
     }
@@ -88,7 +97,7 @@ public abstract class AbstractExecutable {
         } catch (LoginException | IOException | WikibaseException e) {
             e.printStackTrace();
             wiki.logout();
-            dwiki.logout();
+            if (requiresWikidataLogin()) dwiki.logout();
         }
     }
     
