@@ -1396,6 +1396,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
     private void processOldRaion(OldRaionData oldRaion, String regionName)
             throws IOException, WikibaseException {
+        if (oldRaion.successors.values().stream().noneMatch(
+                successor -> !isFormerDistrict(successor.entity()))) {
+            oldRaionsReport.println("SKIPPED " + oldRaion.title
+                    + ": no valid new-raion successors");
+            return;
+        }
         String articleTitle = findHistoricalRaionArticle(oldRaion.title);
         if (articleTitle == null) {
             oldRaionsReport.println("SKIPPED " + oldRaion.title
@@ -1669,8 +1675,9 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         return cleaned;
     }
 
-    private static String formatNewRaions(Iterable<RaionSuccessor> successors) {
+    static String formatNewRaions(Iterable<RaionSuccessor> successors) {
         List<String> links = java.util.stream.StreamSupport.stream(successors.spliterator(), false)
+                .filter(successor -> !isFormerDistrict(successor.entity()))
                 .sorted(Comparator.comparing(RaionSuccessor::name, String.CASE_INSENSITIVE_ORDER))
                 .map(successor -> "{{Ill-wd|" + successor.entity().getId()
                         + "|3=" + successor.name() + "}}")
@@ -1800,7 +1807,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         }
     }
 
-    private record RaionSuccessor(Entity entity, String name) {}
+    record RaionSuccessor(Entity entity, String name) {}
 
     record HistoricalName(String name, String bracketContent, String remainder,
             String trailingText) {}
@@ -1827,6 +1834,9 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             Entity adminEntity = readWikidata(
                     () -> dwiki.getWikibaseItemById(itemValue.getEnt()));
             if (adminEntity == null) {
+                continue;
+            }
+            if (isFormerDistrict(adminEntity)) {
                 continue;
             }
             String roLabel = adminEntity.getLabels().get("ro");

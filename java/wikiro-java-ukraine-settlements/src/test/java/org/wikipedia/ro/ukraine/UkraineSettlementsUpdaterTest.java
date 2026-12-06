@@ -193,6 +193,22 @@ class UkraineSettlementsUpdaterTest {
     }
 
     @Test
+    void excludesFormerDistrictsWhenFormattingRaionSuccessors() {
+        Entity former = new Entity("Q2215622");
+        Property instanceOf = new Property("P31");
+        former.addClaim(instanceOf, new Claim(
+                instanceOf, new Item(new Entity("Q114072597"))));
+        Entity current = new Entity("Q103812172");
+
+        String result = UkraineSettlementsUpdater.formatNewRaions(List.of(
+                new UkraineSettlementsUpdater.RaionSuccessor(former, "Jașkiv"),
+                new UkraineSettlementsUpdater.RaionSuccessor(current, "Uman")));
+
+        assertEquals("{{Ill-wd|Q103812172|3=raionul Uman}}", result);
+        assertFalse(result.contains("Q2215622"));
+    }
+
+    @Test
     void resolvesHromadaNameFromCapitalInsteadOfRaionParent() throws Exception {
         Entity hromada = new Entity("Q28546697");
         hromada.addLabel("uk", "Стеблівська селищна громада");
