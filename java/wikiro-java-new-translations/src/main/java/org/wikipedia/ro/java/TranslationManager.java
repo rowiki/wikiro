@@ -69,12 +69,11 @@ public class TranslationManager extends AbstractExecutable {
     @Override
     protected void execute() throws IOException, WikibaseException, LoginException {
         // Fail fast rather than silently running as an anonymous/unauthenticated account
-        if (null == wiki.getCurrentUser() || null == dwiki.getCurrentUser()) {
-            throw new FailedLoginException("Not authenticated on wiki and/or dwiki; aborting to avoid unauthenticated edits");
+        if (null == wiki.getCurrentUser()) {
+            throw new FailedLoginException("Not authenticated on wiki; aborting to avoid unauthenticated edits");
         }
         deferredTranslations.clear();
         wiki.setAssertionMode(Wiki.ASSERT_USER);
-        dwiki.setAssertionMode(Wiki.ASSERT_USER);
 
         LocalDate lastVisit = findLastVisit();
         RequestHelper helper = wiki.new RequestHelper();
@@ -519,6 +518,11 @@ public class TranslationManager extends AbstractExecutable {
             cause.map(Throwable::getClass).orElse(null),
             cause.map(Throwable::getClass).map(Objects::toString).orElse("necunoscut"),
             cause.map(Throwable::getMessage).orElse("necunoscut"));
+    }
+
+    @Override
+    protected boolean requiresWikidataLogin() {
+        return false;
     }
 
     @Override
