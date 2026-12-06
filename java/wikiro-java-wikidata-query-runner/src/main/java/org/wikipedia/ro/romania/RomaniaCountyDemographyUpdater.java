@@ -2,8 +2,8 @@ package org.wikipedia.ro.romania;
 
 import java.io.File;
 import java.io.IOException;
-import java.text.NumberFormat;
 import java.text.Normalizer;
+import java.text.NumberFormat;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -38,8 +38,7 @@ import lombok.extern.slf4j.Slf4j;
  * <p>The files are given by {@code -DethnicityXlsx=} and {@code -DreligionXlsx=}. Runs in dry-run mode
  * unless started with {@code -DdryRun=false}; see {@link WikidataQueryProcessor}.
  *
- * <p>If the article already contains the delimiting comments, the block between them is replaced; otherwise
- * the block is inserted right below the "Populația"/"Demografie" heading. Articles with neither are skipped.
+ * <p>Only the block between the delimiting comments of the article is replaced; articles without them are skipped.
  */
 @Slf4j
 public class RomaniaCountyDemographyUpdater extends WikidataQueryProcessor {
@@ -51,8 +50,6 @@ public class RomaniaCountyDemographyUpdater extends WikidataQueryProcessor {
     private static final String END_MARKER = "<!--sfârșit secțiune demografie-->";
     private static final Pattern MARKED_PATTERN = Pattern
             .compile("<!--\\s*secțiune demografie\\s*-->.*?<!--\\s*sfârșit secțiune demografie\\s*-->", Pattern.DOTALL);
-    private static final Pattern HEADING_PATTERN = Pattern.compile("^==\\s*(Populați(?:e|a)|Demografie)[^=\\r\\n]*==[ \\t]*\\r?\\n",
-            Pattern.MULTILINE);
 
     private static final String OTHERS = "altele";
     private static final String UNKNOWN = "necunoscută";
@@ -154,6 +151,18 @@ public class RomaniaCountyDemographyUpdater extends WikidataQueryProcessor {
         RELIGIOUS_GROUPS.put(key, new Group(label, qid, color));
     }
 
+    // 1-based row ranges and 0-based columns of the sheet in Tabel-1.01.xls
+    private static final int[] TOTAL_ROWS = {9, 60};
+    private static final int[] URBAN_ROWS = {64, 113};
+    private static final int[] RURAL_ROWS = {117, 166};
+    private static final int COL_2011 = 7;
+    private static final int COL_2021 = 8;
+    private static final String MEDIUM_REF_NAME = "insse_2021_med";
+
+    /** Population of a county at the previous census, and by residence area at the latest one. */
+    private record History(long pop2011, long urban, long rural) {
+    }
+
     private static final String OLD_RITE_ROMANIAN_QID = "Q1997209";
 
     /** Population by group label, in the order of the columns of the source table. */
@@ -166,6 +175,9 @@ public class RomaniaCountyDemographyUpdater extends WikidataQueryProcessor {
             "/work/var/wki/db/ro/2021/Tabel-2.02.1-si-Tabel-2.02.2.xlsx"));
     private final File religionFile = new File(System.getProperty("religionXlsx",
             "/work/var/wki/db/ro/2021/Tabel-2.04.1-si-Tabel-2.04.2.xlsx"));
+
+    private final File censusHistoryFile = new File(System.getProperty("censusHistoryXls",
+            "/work/var/wki/db/ro/2021/Tabel-1.01.xls"));
 
     private WikidataEntitiesCache wdcache;
     private int changedCount = 0;
@@ -212,23 +224,25 @@ public class RomaniaCountyDemographyUpdater extends WikidataQueryProcessor {
             return;
         }
 
-        String articleText = wiki.getPageText(List.of(title)).stream().findFirst().orElse("");
-        String section = START_MARKER + "<div style=\"float:left\">" + buildPieChart(countyName, ethnic, StatType.ETHNIC, null)
-                + buildPieChart(countyName, religious, StatType.RELIGIOUS, "clear: none;") + "\n</div>\n"
-                + buildText(countyName, ethnic, religious) + END_MARKER;
-
-        String newText;
-        Matcher marked = MARKED_PATTERN.matcher(articleText);
-        Matcher heading = HEADING_PATTERN.matcher(articleText);
-        if (marked.find()) {
-            newText = marked.replaceFirst(Matcher.quoteReplacement(section));
-        } else if (heading.find()) {
-            newText = articleText.substring(0, heading.end()) + section + "\n" + articleText.substring(heading.end());
-        } else {
-            log.warn(title + ": no demography section or markers found");
+        History history = readHistory(censusHistoryFile, countyName);
+        if (history == null) {
+            log.warn("No previous census / residence area data found for " + title);
             skippedCount++;
             return;
         }
+
+        String articleText = wiki.getPageText(List.of(title)).stream().findFirst().orElse("");
+        String section = START_MARKER + "<div style=\"float:left\">" + buildPieChart(countyName, ethnic, StatType.ETHNIC, null)
+                + buildPieChart(countyName, religious, StatType.RELIGIOUS, "clear: none;") + "\n</div>\n"
+                + buildText(countyName, ethnic, religious, history) + END_MARKER;
+
+        Matcher marked = MARKED_PATTERN.matcher(articleText);
+        if (!marked.find()) {
+            log.warn(title + ": no demography markers found");
+            skippedCount++;
+            return;
+        }
+        String newText = marked.replaceFirst(Matcher.quoteReplacement(section));
         if (savePage(title, articleText, newText, EDIT_SUMMARY) || !newText.equals(articleText)) {
             changedCount++;
         }
@@ -311,15 +325,60 @@ public class RomaniaCountyDemographyUpdater extends WikidataQueryProcessor {
         return Normalizer.normalize(s, Normalizer.Form.NFD).replaceAll("\\p{M}", "");
     }
 
-    private String buildText(String countyName, CountyStats ethnic, CountyStats religious) {
+    private String buildText(String countyName, CountyStats ethnic, CountyStats religious, History history) {
+        long total = ethnic.total;
+        String comparison;
+        if (total == history.pop2011()) {
+            comparison = ", la fel ca la";
+        } else {
+            comparison = (total > history.pop2011() ? ", în creștere față de" : ", în scădere față de");
+        }
+        comparison += " [[Recensământul populației din 2011 (România)|recensământul anterior din 2011]]";
+        if (total != history.pop2011()) {
+            comparison += ", când se înregistraseră " + substPluralRo(history.pop2011());
+        }
         String intro = String.format(
-                "Conform [[Recensământul Populației și Locuințelor 2021 (România)|recensământului efectuat în 2021]], populația județului %s se ridică la %s.",
-                countyName, substPluralRo(ethnic.total));
+                "Conform [[Recensământul Populației și Locuințelor 2021 (România)|recensământului efectuat în 2021]], populația județului %s se ridică la %s%s.<ref name=\"%s\">{{Citat recensământ România 2021|tabel=1.01}}</ref>",
+                countyName, substPluralRo(total), comparison, MEDIUM_REF_NAME);
+        String residence = String.format(
+                "În mediul urban trăiau %s (%s%%), în timp ce restul de %s (%s%%) trăiau în mediul rural.<ref name=\"%s\" />",
+                substPluralRo(history.urban()), percent(history.urban(), total), substPluralRo(history.rural()),
+                percent(history.rural(), total), MEDIUM_REF_NAME);
         boolean lipovenii = ethnic.values.entrySet().stream()
                 .anyMatch(e -> "ruși lipoveni".equals(e.getKey().label()) && e.getValue() > 0);
         String ethnicPhrase = StringUtils.capitalize(buildPhrase(ethnic, StatType.ETHNIC, true));
         String religiousPhrase = "Din punct de vedere confesional, " + buildPhrase(religious, StatType.RELIGIOUS, !lipovenii);
-        return String.join(" ", intro, ethnicPhrase, religiousPhrase);
+        return String.join(" ", intro, residence, ethnicPhrase, religiousPhrase);
+    }
+
+    // Reads the 2011 population of the county, and its 2021 urban and rural population.
+    private static History readHistory(File file, String countyName) throws IOException {
+        String wanted = stripDiacritics(countyName).toUpperCase(Locale.ROOT);
+        try (Workbook workbook = WorkbookFactory.create(file, null, true)) {
+            Sheet sheet = workbook.getSheetAt(0);
+            DataFormatter fmt = new DataFormatter();
+            Long pop2011 = findValue(sheet, fmt, TOTAL_ROWS, wanted, COL_2011);
+            Long urban = findValue(sheet, fmt, URBAN_ROWS, wanted, COL_2021);
+            Long rural = findValue(sheet, fmt, RURAL_ROWS, wanted, COL_2021);
+            if (pop2011 == null || urban == null || rural == null) {
+                return null;
+            }
+            return new History(pop2011, urban, rural);
+        }
+    }
+
+    private static Long findValue(Sheet sheet, DataFormatter fmt, int[] rows, String wantedName, int column) {
+        for (int r = rows[0] - 1; r <= rows[1] - 1; r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) {
+                continue;
+            }
+            String label = fmt.formatCellValue(row.getCell(0));
+            if (label.startsWith("  ") && label.trim().equals(wantedName)) {
+                return parseCount(fmt.formatCellValue(row.getCell(column)));
+            }
+        }
+        return null;
     }
 
     private static String substPluralRo(long number) {
