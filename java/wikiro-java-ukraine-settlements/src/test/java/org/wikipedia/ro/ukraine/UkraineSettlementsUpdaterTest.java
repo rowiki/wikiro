@@ -19,6 +19,7 @@ import org.wikibase.data.Entity;
 import org.wikibase.data.Item;
 import org.wikibase.data.Property;
 import org.wikibase.data.Rank;
+import org.wikibase.data.Time;
 import org.wikipedia.Wiki;
 import org.wikipedia.ro.translit.IcuTransliterationService;
 
@@ -242,9 +243,45 @@ class UkraineSettlementsUpdaterTest {
         assertEquals("Stebliv", updater.resolveNewHromadaName(hromada));
     }
 
+    @Test
+    void classifiesSettlementsBySpecificTypeBeforeGenericHumanSettlement() {
+        Entity village = new Entity("Q1");
+        addItemClaim(village, "P31", "Q486972");
+        addItemClaim(village, "P31", "Q21672098");
+        assertEquals(UkraineSettlementsUpdater.SettlementType.VILLAGE,
+                UkraineSettlementsUpdater.classifySettlement(village));
+
+        Entity regionalCity = new Entity("Q2");
+        addItemClaim(regionalCity, "P31", "Q486972");
+        addItemClaim(regionalCity, "P31", "Q5123999");
+        assertEquals(UkraineSettlementsUpdater.SettlementType.REGIONAL_CITY,
+                UkraineSettlementsUpdater.classifySettlement(regionalCity));
+
+        Entity urbanSettlement = new Entity("Q3");
+        addItemClaim(urbanSettlement, "P31", "Q4100864");
+        assertEquals(UkraineSettlementsUpdater.SettlementType.URBAN_SETTLEMENT,
+                UkraineSettlementsUpdater.classifySettlement(urbanSettlement));
+    }
+
+    @Test
+    void ignoresExpiredSettlementTypeWhenClassifying() {
+        Entity settlement = new Entity("Q1");
+        Property instanceOf = new Property("P31");
+        Claim expiredCity = new Claim(instanceOf, new Item(new Entity("Q5123999")));
+        expiredCity.setId("expired-city");
+        expiredCity.setRank(Rank.NORMAL);
+        expiredCity.addQualifier(new Property("P582"), new Time(2020));
+        settlement.addClaim(instanceOf, expiredCity);
+        addItemClaim(settlement, "P31", "Q486972");
+
+        assertEquals(UkraineSettlementsUpdater.SettlementType.HAMLET,
+                UkraineSettlementsUpdater.classifySettlement(settlement));
+    }
+
     private static void addItemClaim(Entity entity, String propertyId, String targetId) {
         Property property = new Property(propertyId);
         Claim claim = new Claim(property, new Item(new Entity(targetId)));
+        claim.setId(entity.getId() + "-" + propertyId + "-" + targetId);
         claim.setRank(Rank.NORMAL);
         entity.addClaim(property, claim);
     }

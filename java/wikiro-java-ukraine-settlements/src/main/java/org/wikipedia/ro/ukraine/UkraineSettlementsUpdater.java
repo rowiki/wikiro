@@ -92,6 +92,11 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
     /** Q4100864 = "urban-type settlement" */
     private static final String URBAN_TYPE_SETTLEMENT_QID = "Q4100864";
+    private static final String REGIONAL_CITY_QID = "Q5123999";
+    private static final String RAIONAL_CITY_QID = "Q12131624";
+    private static final String URBAN_SETTLEMENT_QID = "Q2989457";
+    private static final String VILLAGE_QID = "Q21672098";
+    private static final String HUMAN_SETTLEMENT_QID = "Q486972";
 
     /** Q114072597 = "former district of Ukraine" */
     private static final String FORMER_DISTRICT_QID = "Q114072597";
@@ -1327,6 +1332,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         }
 
         private String buildNewHromadaArticle(NewHromadaData hromada, String hromadaName) {
+            HromadaComposition composition = buildHromadaComposition(hromada);
             StringBuilder text = new StringBuilder("{{Infocaseta Așezare}}\n");
             text.append("'''").append(hromadaName).append("''' este o ")
                     .append("{{Ill-wd|Q104841013|3=hromadă}} în ")
@@ -1334,32 +1340,135 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     .append("[[regiunea ").append(hromada.regionName)
                     .append("]], [[Ucraina]].\n")
                     .append("{{Introducere așezare}}\n\n")
-                    .append("Ea cuprinde satele: ")
-                    .append(formatHromadaSettlements(hromada)).append("\n\n")
+                    .append("Ea cuprinde ")
+                    .append(composition.summary()).append(".\n");
+            for (String detailParagraph : composition.detailParagraphs()) {
+                text.append('\n').append(detailParagraph);
+            }
+            text.append("\n\n")
                     .append("[[Categorie:Hromade în raionul ")
                     .append(hromada.raionName).append(", ")
                     .append(hromada.regionName).append("]]");
             return text.toString();
         }
 
-        private static String formatHromadaSettlements(NewHromadaData hromada) {
+        private static HromadaComposition buildHromadaComposition(NewHromadaData hromada) {
             Set<String> capitals = Optional.ofNullable(hromada.entity.getBestClaims(P36))
                     .orElse(Collections.emptySet()).stream()
                     .filter(claim -> claim.getValue() instanceof Item)
                     .map(claim -> ((Item) claim.getValue()).getEnt().getId())
                     .collect(java.util.stream.Collectors.toSet());
-            List<String> items = hromada.settlements.values().stream()
-                    .sorted((first, second) -> ROMANIAN_COLLATOR.compare(first.name(), second.name()))
-                    .map(settlement -> "{{Ill-wd|" + settlement.entity().getId()
-                            + "|3=" + settlement.name() + "}}"
-                            + (capitals.contains(settlement.entity().getId()) ? " (reședința)" : ""))
-                    .toList();
-            if (items.size() < 10) {
-                return joinWithAnd(items) + ".";
+            Map<SettlementType, List<HromadaSettlement>> grouped = new LinkedHashMap<>();
+            for (SettlementType type : SettlementType.values()) {
+                grouped.put(type, new ArrayList<>());
             }
-            return "\n{{Coloane-start|num=2}}\n* "
-                    + String.join("\n* ", items)
-                    + "\n{{Coloane-sfârsit}}";
+            hromada.settlements.values().forEach(settlement -> {
+                SettlementType type = classifySettlement(settlement.entity());
+                if (type != SettlementType.UNKNOWN) {
+                    grouped.get(type).add(settlement);
+                }
+            });
+
+            List<String> summaryParts = new ArrayList<>();
+            List<String> detailParagraphs = new ArrayList<>();
+            for (SettlementType type : SettlementType.values()) {
+                List<HromadaSettlement> settlements = grouped.get(type);
+                if (settlements.isEmpty()) {
+                    continue;
+                }
+                settlements.sort((first, second) ->
+                        ROMANIAN_COLLATOR.compare(first.name(), second.name()));
+                List<String> links = settlements.stream()
+                        .map(settlement -> "{{Ill-wd|" + settlement.entity().getId()
+                                + "|3=" + settlement.name() + "}}"
+                                + (capitals.contains(settlement.entity().getId())
+                                        ? " (reședința)" : ""))
+                        .toList();
+                boolean summarized = (type == SettlementType.VILLAGE
+                        || type == SettlementType.HAMLET) && links.size() > 6;
+                String label = links.size() == 1 ? type.singular() : type.plural();
+                String enumeration = summarized
+                        ? links.size() + " " + (type == SettlementType.VILLAGE ? "sate" : "cătune")
+                        : joinWithAnd(links);
+                summaryParts.add(label + " " + enumeration);
+                if (summarized) {
+                    detailParagraphs.add(capitalize(type.plural()) + " comunei sunt:\n"
+                            + "{{Coloane-start|num=2}}\n* "
+                            + String.join("\n* ", links)
+                            + "\n{{Coloane-sfârsit}}");
+                }
+            }
+            return new HromadaComposition(joinWithAnd(summaryParts, "; "), detailParagraphs);
+        }
+
+        static SettlementType classifySettlement(Entity settlement) {
+            Set<String> types = activeInstanceOfIds(settlement);
+            if (types.contains(REGIONAL_CITY_QID)) {
+                return SettlementType.REGIONAL_CITY;
+            }
+            if (types.contains(RAIONAL_CITY_QID)) {
+                return SettlementType.RAIONAL_CITY;
+            }
+            if (types.contains(URBAN_SETTLEMENT_QID)
+                    || types.contains(URBAN_TYPE_SETTLEMENT_QID)) {
+                return SettlementType.URBAN_SETTLEMENT;
+            }
+            if (types.contains(VILLAGE_QID)) {
+                return SettlementType.VILLAGE;
+            }
+            return types.contains(HUMAN_SETTLEMENT_QID)
+                    ? SettlementType.HAMLET : SettlementType.UNKNOWN;
+        }
+
+        private static Set<String> activeInstanceOfIds(Entity settlement) {
+            Set<Claim> claims = settlement.getClaims(P31);
+            if (claims == null) {
+                return Collections.emptySet();
+            }
+            return claims.stream()
+                    .filter(claim -> !claim.getQualifiers().containsKey(P582))
+                    .filter(claim -> claim.getValue() instanceof Item)
+                    .map(claim -> ((Item) claim.getValue()).getEnt().getId())
+                    .collect(java.util.stream.Collectors.toSet());
+        }
+
+        private static String capitalize(String text) {
+            return text.substring(0, 1).toUpperCase(java.util.Locale.ROOT) + text.substring(1);
+        }
+
+        private static String joinWithAnd(List<String> values, String separator) {
+            if (values.size() < 2) {
+                return values.isEmpty() ? "" : values.get(0);
+            }
+            return String.join(separator, values.subList(0, values.size() - 1))
+                    + separator + "și " + values.get(values.size() - 1);
+        }
+
+        private record HromadaComposition(String summary, List<String> detailParagraphs) {}
+
+        enum SettlementType {
+            REGIONAL_CITY("orașul regional", "orașele regionale"),
+            RAIONAL_CITY("orașul raional", "orașele raionale"),
+            URBAN_SETTLEMENT("așezarea de tip urban", "așezările de tip urban"),
+            VILLAGE("satul", "satele"),
+            HAMLET("cătunul", "cătunele"),
+            UNKNOWN("", "");
+
+            private final String singular;
+            private final String plural;
+
+            SettlementType(String singular, String plural) {
+                this.singular = singular;
+                this.plural = plural;
+            }
+
+            private String singular() {
+                return singular;
+            }
+
+            private String plural() {
+                return plural;
+            }
         }
 
         static RuleBasedCollator createRomanianCollator() {
