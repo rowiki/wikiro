@@ -74,6 +74,7 @@ public class TranslationManager extends AbstractExecutable {
         }
         deferredTranslations.clear();
         wiki.setAssertionMode(Wiki.ASSERT_USER);
+        wiki.setMaxLag(30);
 
         LocalDate lastVisit = findLastVisit();
         RequestHelper helper = wiki.new RequestHelper();
