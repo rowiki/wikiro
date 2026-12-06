@@ -439,7 +439,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         if (p31Claims != null) {
             for (Claim claim : p31Claims) {
                 if (claim.getValue() instanceof Item item
-                        && URBAN_TYPE_SETTLEMENT_QID.equals(item.getEnt().getId())) {
+                        && URBAN_TYPE_SETTLEMENT_QID.equals(normalizeQid(item.getEnt().getId()))) {
                     return true;
                 }
             }
@@ -1356,7 +1356,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             Set<String> capitals = Optional.ofNullable(hromada.entity.getBestClaims(P36))
                     .orElse(Collections.emptySet()).stream()
                     .filter(claim -> claim.getValue() instanceof Item)
-                    .map(claim -> ((Item) claim.getValue()).getEnt().getId())
+                    .map(claim -> normalizeQid(((Item) claim.getValue()).getEnt().getId()))
                     .collect(java.util.stream.Collectors.toSet());
             Map<SettlementType, List<HromadaSettlement>> grouped = new LinkedHashMap<>();
             for (SettlementType type : SettlementType.values()) {
@@ -1428,7 +1428,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             return claims.stream()
                     .filter(claim -> !claim.getQualifiers().containsKey(P582))
                     .filter(claim -> claim.getValue() instanceof Item)
-                    .map(claim -> ((Item) claim.getValue()).getEnt().getId())
+                    .map(claim -> normalizeQid(((Item) claim.getValue()).getEnt().getId()))
                     .collect(java.util.stream.Collectors.toSet());
         }
 
@@ -1483,7 +1483,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         Set<Claim> instanceOfClaims = entity.getClaims(P31);
         return instanceOfClaims != null && instanceOfClaims.stream()
                 .anyMatch(claim -> claim.getValue() instanceof Item item
-                        && FORMER_DISTRICT_QID.equals(item.getEnt().getId()));
+                        && FORMER_DISTRICT_QID.equals(normalizeQid(item.getEnt().getId())));
     }
 
     private void processOldRaions(String regionName) {
@@ -1798,6 +1798,13 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         return "raioanele " + joinWithAnd(links);
     }
 
+    static String normalizeQid(String id) {
+        if (id == null || id.isBlank()) {
+            return id;
+        }
+        return id.startsWith("Q") ? id : "Q" + id;
+    }
+
     static String joinWithAnd(List<String> values) {
         if (values.size() < 2) {
             return values.isEmpty() ? "" : values.get(0);
@@ -2040,7 +2047,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         if (p31Claims != null) {
             for (Claim claim : p31Claims) {
                 if (claim.getValue() instanceof Item item
-                        && HROMADA_QID.equals(item.getEnt().getId())) {
+                        && HROMADA_QID.equals(normalizeQid(item.getEnt().getId()))) {
                     return true;
                 }
             }

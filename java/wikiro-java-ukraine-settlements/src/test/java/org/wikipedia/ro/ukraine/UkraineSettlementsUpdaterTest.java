@@ -191,6 +191,11 @@ class UkraineSettlementsUpdaterTest {
         modernDistrict.addClaim(instanceOf, new Claim(
                 instanceOf, new Item(new Entity("Q123"))));
         assertFalse(UkraineSettlementsUpdater.isFormerDistrict(modernDistrict));
+
+        Entity numericFormerDistrict = new Entity("Q3");
+        numericFormerDistrict.addClaim(instanceOf, new Claim(
+                instanceOf, new Item(new Entity("114072597"))));
+        assertTrue(UkraineSettlementsUpdater.isFormerDistrict(numericFormerDistrict));
     }
 
     @Test
@@ -261,6 +266,15 @@ class UkraineSettlementsUpdaterTest {
         addItemClaim(urbanSettlement, "P31", "Q4100864");
         assertEquals(UkraineSettlementsUpdater.SettlementType.URBAN_SETTLEMENT,
                 UkraineSettlementsUpdater.classifySettlement(urbanSettlement));
+    }
+
+    @Test
+    void normalizesNumericWikibaseIdsForSettlementTypes() {
+        Entity village = new Entity("Q1");
+        addItemClaim(village, "P31", "21672098");
+        assertEquals(UkraineSettlementsUpdater.SettlementType.VILLAGE,
+                UkraineSettlementsUpdater.classifySettlement(village));
+        assertEquals("Q21672098", UkraineSettlementsUpdater.normalizeQid("21672098"));
     }
 
     @Test
