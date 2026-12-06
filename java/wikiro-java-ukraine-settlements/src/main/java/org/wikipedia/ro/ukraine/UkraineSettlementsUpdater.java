@@ -39,6 +39,8 @@ import org.wikibase.data.Rank;
 import org.wikibase.data.Sitelink;
 import org.wikibase.data.Snak;
 import org.wikibase.data.Time;
+import com.github.difflib.DiffUtils;
+import com.github.difflib.UnifiedDiffUtils;
 import org.wikipedia.Wiki;
 import org.wikipedia.ro.model.WikiTemplate;
 import org.wikipedia.ro.parser.ParseResult;
@@ -382,10 +384,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         System.out.println();
 
         textChangesReport.println("-------- " + pageName + " -------");
-        textChangesReport.println("FROM:");
-        textChangesReport.println(pageText);
-        textChangesReport.println("TO:");
-        textChangesReport.println(newArticleText);
+        textChangesReport.println(unifiedDiff(pageName, pageText, newArticleText));
         textChangesReport.println();
     }
 
@@ -1146,13 +1145,11 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         System.out.println();
 
         textChangesReport.println("-------- " + commune.title + " [old commune] -------");
-        textChangesReport.println("FROM:");
-        textChangesReport.println(pageText);
-        textChangesReport.println("TO:");
-        textChangesReport.println(newArticleText);
+        textChangesReport.println(unifiedDiff(commune.title, pageText, newArticleText));
         textChangesReport.println();
-        oldCommunesReport.println(commune.title + ": " + extractIntro(pageText)
-                + " -> " + newIntro);
+        oldCommunesReport.println("-------- " + commune.title + " -------");
+        oldCommunesReport.println(unifiedDiff(commune.title, pageText, newArticleText));
+        oldCommunesReport.println();
     }
 
     private void registerOldRaion(String oldRaionLink, Entity settlementEntity,
@@ -1421,13 +1418,11 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         System.out.println(newArticleText);
         System.out.println();
 
-        oldRaionsReport.println(articleTitle + ": " + extractIntro(pageText)
-                + " -> " + newIntro);
+        oldRaionsReport.println("-------- " + articleTitle + " -------");
+        oldRaionsReport.println(unifiedDiff(articleTitle, pageText, newArticleText));
+        oldRaionsReport.println();
         textChangesReport.println("-------- " + articleTitle + " [old raion] -------");
-        textChangesReport.println("FROM:");
-        textChangesReport.println(pageText);
-        textChangesReport.println("TO:");
-        textChangesReport.println(newArticleText);
+        textChangesReport.println(unifiedDiff(articleTitle, pageText, newArticleText));
         textChangesReport.println();
     }
 
@@ -1701,6 +1696,20 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         String type = entityTypePhrase.substring(article.length()).trim();
         return Pattern.compile("(?i)\\b" + Pattern.quote(article)
                 + "\\s+(?:\\[\\[[^\\]|]+\\|)?" + Pattern.quote(type) + "(?:\\]\\])?");
+    }
+
+    static String unifiedDiff(String title, String before, String after) {
+        List<String> oldLines = lines(before);
+        List<String> newLines = lines(after);
+        var patch = DiffUtils.diff(oldLines, newLines);
+        List<String> diffLines = UnifiedDiffUtils.generateUnifiedDiff(
+                title, title, oldLines, patch, 3);
+        return diffLines.isEmpty() ? "--- " + title + "\n+++ " + title + "\n(no changes)"
+                : String.join("\n", diffLines);
+    }
+
+    private static List<String> lines(String text) {
+        return List.of(text.replace("\r\n", "\n").split("\n", -1));
     }
 
     private static int matchingClosingParenthesis(String text, int opening) {

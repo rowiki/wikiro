@@ -126,6 +126,20 @@ class UkraineSettlementsUpdaterTest {
     }
 
     @Test
+    void computesUnifiedDiffWithLimitedContext() {
+        String before = "line0\nline1\nline2\nline3\nold phrase\nline5\nline6\nline7\nline8\nline9";
+        String after = "line0\nline1\nline2\nline3\nnew phrase\nline5\nline6\nline7\nline8\nline9";
+
+        String diff = UkraineSettlementsUpdater.unifiedDiff("Page", before, after);
+
+        assertTrue(diff.startsWith("--- Page\n+++ Page\n@@"));
+        assertTrue(diff.contains("-old phrase"));
+        assertTrue(diff.contains("+new phrase"));
+        assertFalse(diff.contains(" line0"));
+        assertFalse(diff.contains(" line9"));
+    }
+
+    @Test
     void identifiesFormerDistrictClaims() {
         Entity district = new Entity("Q1");
         Property instanceOf = new Property("P31");
