@@ -10,13 +10,16 @@ import java.io.PrintWriter;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryMXBean;
 import java.lang.management.MemoryUsage;
+import java.text.ParseException;
+import java.text.RuleBasedCollator;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -70,6 +73,9 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     /** P1448 = "official name" */
     private static final Property P1448 = WikibasePropertyFactory.getWikibaseProperty("P1448");
 
+    /** P1383 = "contains administrative territorial entity" */
+    private static final Property P1383 = WikibasePropertyFactory.getWikibaseProperty("P1383");
+
     /** P582 = "end time" */
     private static final Property P582 = WikibasePropertyFactory.getWikibaseProperty("P582");
 
@@ -84,6 +90,9 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
     /** Q4100864 = "urban-type settlement" */
     private static final String URBAN_TYPE_SETTLEMENT_QID = "Q4100864";
+
+    /** Q114072597 = "former district of Ukraine" */
+    private static final String FORMER_DISTRICT_QID = "Q114072597";
 
     /** Regions where the settlement's existing Romanian name/title predates the 2020 reform
      *  and must be kept as-is, instead of being replaced/renamed using the new raion/hromada. */
@@ -125,6 +134,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
     private static final int MEMORY_LOG_INTERVAL = 50;
     private static final int API_MAX_LAG_SECONDS = 25;
+    private static final String ROMANIAN_COLLATION_RULES =
+            "<  0 < 1 < 2 < 3 < 4 < 5 < 6 < 7 < 8 < 9 "
+            + "< a, A < ă, Ă < â, Â‚ < b, B < c, C < d, D < e, E < f, F < g, G < h, H < i, I"
+            + "< î, Î < j, J < k, K < l, L < m, M < n, N < o, O < p, P < q, Q < r, R"
+            + "< s, S < ș, Ș < t, T < ț, Ț < u, U < v, V < w, W < x, X < y, Y < z, Z";
+    private static final RuleBasedCollator ROMANIAN_COLLATOR = createRomanianCollator();
 
     private IcuTransliterationService transliterationService;
     private Wiki ukWiki;
@@ -135,11 +150,13 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private PrintWriter oldNamesReport;
     private PrintWriter oldRaionsReport;
     private PrintWriter oldCommunesReport;
+    private PrintWriter hromadasReport;
     private PrintWriter textChangesReport;
     private final Set<String> loggedRaionMismatches = new LinkedHashSet<>();
     private final Set<String> loggedRaionInteriorCircumflex = new LinkedHashSet<>();
     private Map<String, OldCommuneData> oldCommunes = new LinkedHashMap<>();
     private Map<String, OldRaionData> oldRaions = new LinkedHashMap<>();
+    private Map<String, NewHromadaData> newHromadas = new LinkedHashMap<>();
     private boolean wikidataLoggedIn;
     private final MemoryMXBean memoryBean = ManagementFactory.getMemoryMXBean();
 
@@ -181,6 +198,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         oldNamesReport = new PrintWriter(new FileWriter("report-old-names.txt"), true);
         oldRaionsReport = new PrintWriter(new FileWriter("report-old-raions.txt"), true);
         oldCommunesReport = new PrintWriter(new FileWriter("report-old-communes.txt"), true);
+        hromadasReport = new PrintWriter(new FileWriter("report-hromadas.txt"), true);
         textChangesReport = new PrintWriter(new FileWriter("report-text-changes.txt"), true);
         System.out.println(shouldApplyChanges()
                 ? "Mode: APPLY CHANGES"
@@ -206,6 +224,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 }
                 oldCommunes = new LinkedHashMap<>();
                 oldRaions = new LinkedHashMap<>();
+                newHromadas = new LinkedHashMap<>();
 
                 for (String pattern : SETTLEMENT_CATEGORY_PATTERNS) {
                     String settlementCategory = String.format(pattern, regionName);
@@ -231,6 +250,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 }
                 processOldCommunes(regionName);
                 processOldRaions(regionName);
+                processNewHromadas(regionName);
             }
             logMemoryUsage("End (" + processedCount + " settlements total)");
         } finally {
@@ -243,6 +263,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             oldNamesReport.close();
             oldRaionsReport.close();
             oldCommunesReport.close();
+            hromadasReport.close();
             textChangesReport.close();
         }
     }
@@ -292,9 +313,11 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         String settlementName = resolveSettlementName(pageName, wdEntity, useExistingRoName);
         String oldNames = buildOldNamesParameters(wdEntity);
         if (oldNames != null) {
+            String currentUkrainianName = getPreferredUkrainianNames(wdEntity);
             oldNamesReport.println((wdEntity != null ? wdEntity.getId() : "?")
-                    + ": " + pageName + " -- new name=\"" + getPreferredUkrainianNames(wdEntity)
-                    + "\" -- " + oldNames);
+                    + ": " + pageName + " -- new name=\"" + currentUkrainianName
+                    + "\" (\"" + transliterateReportNames(currentUkrainianName) + "\") -- "
+                    + oldNames);
         }
 
         // Hromada QID and name
@@ -343,6 +366,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         boolean wasOldResidence = RESIDENCE_PATTERN.matcher(intro).find();
         registerOldCommune(oldCommuneLink, wdEntity, hromadaEntity, hromadaName, pageName);
         registerOldRaion(oldRaionLink, wdEntity, raionEntity, raionName);
+        registerNewHromada(hromadaEntity, raionEntity, raionName, wdEntity,
+                settlementName, regionName);
 
         // Compose the new intro
         String newIntro = composeNewIntro(
@@ -528,7 +553,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         return sb.toString();
     }
 
-    private static String replaceInitialAdministrativePhrase(String pageText, String newPhrase) {
+    static String replaceInitialAdministrativePhrase(String pageText, String newPhrase) {
         int phraseStart = pageText.indexOf("'''");
         if (phraseStart < 0) {
             return pageText;
@@ -543,16 +568,26 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         return insertIntroductionTemplateAfterFirstParagraph(articleWithNewPhrase, phraseStart);
     }
 
-    private static String insertIntroductionTemplateAfterFirstParagraph(String pageText, int phraseStart) {
-        if (pageText.contains(INTRODUCERE_ASEZARE_TEMPLATE)) {
-            return pageText;
-        }
-        int paragraphEnd = pageText.indexOf("\n\n", phraseStart);
+    static String insertIntroductionTemplateAfterFirstParagraph(String pageText, int phraseStart) {
+        String articleWithoutTemplate = pageText.replace(INTRODUCERE_ASEZARE_TEMPLATE, "");
+        int sectionStart = articleWithoutTemplate.indexOf("\n==", phraseStart);
+        int paragraphEnd = articleWithoutTemplate.indexOf("\n\n", phraseStart);
+        int insertionPoint;
         if (paragraphEnd < 0) {
-            return pageText + "\n\n" + INTRODUCERE_ASEZARE_TEMPLATE;
+            insertionPoint = sectionStart;
+        } else if (sectionStart < 0) {
+            insertionPoint = paragraphEnd;
+        } else {
+            insertionPoint = Math.min(paragraphEnd, sectionStart);
         }
-        return pageText.substring(0, paragraphEnd) + "\n\n"
-                + INTRODUCERE_ASEZARE_TEMPLATE + pageText.substring(paragraphEnd);
+        if (insertionPoint < 0) {
+            insertionPoint = articleWithoutTemplate.length();
+        }
+        String before = articleWithoutTemplate.substring(0, insertionPoint)
+                .replaceAll("[\\r\\n]+$", "");
+        String after = articleWithoutTemplate.substring(insertionPoint)
+                .replaceFirst("^(?:\\r?\\n)+", "");
+        return before + "\n\n" + INTRODUCERE_ASEZARE_TEMPLATE + "\n\n" + after;
     }
 
     /**
@@ -657,6 +692,15 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 .map(claim -> ((LanguageString) claim.getValue()).getText())
                 .distinct()
                 .sorted()
+                .collect(java.util.stream.Collectors.joining(", "));
+    }
+
+    private String transliterateReportNames(String names) {
+        if (names == null || names.isEmpty()) {
+            return "";
+        }
+        return java.util.Arrays.stream(names.split(", "))
+                .map(name -> transliterationService.transliterate(name, "uk"))
                 .collect(java.util.stream.Collectors.joining(", "));
     }
 
@@ -1114,7 +1158,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private void registerOldRaion(String oldRaionLink, Entity settlementEntity,
             Entity newRaionEntity, String newRaionName) {
         String title = wikilinkTarget(oldRaionLink);
-        if (title == null || newRaionEntity == null || newRaionName == null) {
+        if (title == null || newRaionEntity == null || newRaionName == null
+                || isFormerDistrict(newRaionEntity)) {
             return;
         }
         OldRaionData oldRaion = oldRaions.computeIfAbsent(title, OldRaionData::new);
@@ -1134,6 +1179,182 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 oldRaion.historicalEntityIds.add(item.getEnt().getId());
             }
         }
+    }
+
+    private void registerNewHromada(Entity hromadaEntity, Entity raionEntity, String raionName,
+            Entity settlementEntity, String settlementName, String regionName) {
+            if (hromadaEntity == null || raionEntity == null || raionName == null) {
+                return;
+            }
+            NewHromadaData hromada = newHromadas.computeIfAbsent(hromadaEntity.getId(),
+                    ignored -> new NewHromadaData(
+                            hromadaEntity, raionEntity, raionName, regionName));
+            if (settlementEntity != null && settlementName != null) {
+                hromada.settlements.put(settlementEntity.getId(),
+                        new HromadaSettlement(settlementEntity, settlementName));
+            }
+        }
+
+        private void processNewHromadas(String regionName) {
+            String startMessage = "REGION " + regionName + ": processing "
+                    + newHromadas.size() + " new-hromada candidates";
+            System.out.println(startMessage);
+            hromadasReport.println(startMessage);
+            for (NewHromadaData hromada : newHromadas.values()) {
+                try {
+                    processNewHromada(hromada);
+                } catch (IOException | WikibaseException e) {
+                    String message = "ERROR " + hromada.entity.getId() + ": " + e.getMessage();
+                    System.err.println(message);
+                    hromadasReport.println(message);
+                }
+            }
+            hromadasReport.println("REGION " + regionName + ": new-hromada processing finished");
+        }
+
+        private void processNewHromada(NewHromadaData hromada)
+                throws IOException, WikibaseException {
+            String hromadaName = resolveNewHromadaName(hromada.entity);
+            if (hromadaName == null) {
+                hromadasReport.println("SKIPPED " + hromada.entity.getId()
+                        + ": hromada name unavailable");
+                return;
+            }
+            String articleTitle = "Hromada " + hromadaName + ", " + hromada.raionName;
+            if (wiki.exists(Collections.singletonList(articleTitle))[0]) {
+                hromadasReport.println("SKIPPED " + articleTitle + ": article already exists");
+                return;
+            }
+
+            collectHromadaSettlements(hromada);
+            String articleText = buildNewHromadaArticle(hromada, hromadaName);
+            hromadasReport.println("-------- " + articleTitle + " -------");
+            hromadasReport.println(articleText);
+            hromadasReport.println();
+            if (shouldApplyChanges()) {
+                applyArticleChange(articleTitle, articleText,
+                        "Creare articol despre hromada " + hromadaName);
+                hromadasReport.println("CREATED " + articleTitle);
+            } else {
+                hromadasReport.println("PROPOSED " + articleTitle);
+            }
+        }
+
+        private String resolveNewHromadaName(Entity hromadaEntity)
+                throws IOException, WikibaseException {
+            String romanianLabel = hromadaEntity.getLabels().get("ro");
+            if (romanianLabel != null) {
+                return extractHromadaProperName(romanianLabel);
+            }
+            Entity namingEntity = firstClaimedEntity(hromadaEntity, P138);
+            if (namingEntity == null) {
+                namingEntity = firstClaimedEntity(hromadaEntity, P131);
+            }
+            return namingEntity != null ? preferredUkrainianNameTransliterated(namingEntity) : null;
+        }
+
+        private Entity firstClaimedEntity(Entity entity, Property property)
+                throws IOException, WikibaseException {
+            Set<Claim> claims = entity.getBestClaims(property);
+            if (claims == null) {
+                return null;
+            }
+            for (Claim claim : claims) {
+                if (claim.getValue() instanceof Item item) {
+                    return readWikidata(() -> dwiki.getWikibaseItemById(item.getEnt()));
+                }
+            }
+            return null;
+        }
+
+        private String preferredUkrainianNameTransliterated(Entity entity) {
+            Set<Claim> officialNames = entity.getClaims(P1448);
+            if (officialNames == null) {
+                return null;
+            }
+            String ukrainianName = officialNames.stream()
+                    .filter(claim -> claim.getValue() instanceof LanguageString name
+                            && "uk".equals(name.getLanguage()))
+                    .sorted(Comparator.comparing(Claim::getRank).reversed())
+                    .map(claim -> ((LanguageString) claim.getValue()).getText())
+                    .findFirst()
+                    .orElse(null);
+            return ukrainianName == null ? null
+                    : transliterationService.transliterate(substringBefore(ukrainianName, ",").trim(), "uk");
+        }
+
+        private void collectHromadaSettlements(NewHromadaData hromada)
+                throws IOException, WikibaseException {
+            Set<Claim> claims = hromada.entity.getClaims(P1383);
+            if (claims == null) {
+                return;
+            }
+            for (Claim claim : claims) {
+                if (!(claim.getValue() instanceof Item item)
+                        || hromada.settlements.containsKey(item.getEnt().getId())) {
+                    continue;
+                }
+                Entity settlement = readWikidata(
+                        () -> dwiki.getWikibaseItemById(item.getEnt()));
+                if (settlement != null) {
+                    String name = resolveEntityDisplayName(settlement, hromada.regionName);
+                    if (name != null) {
+                        hromada.settlements.put(settlement.getId(),
+                                new HromadaSettlement(settlement, name));
+                    }
+                }
+            }
+        }
+
+        private String buildNewHromadaArticle(NewHromadaData hromada, String hromadaName) {
+            StringBuilder text = new StringBuilder("{{Infocaseta Așezare}}\n");
+            text.append("'''").append(hromadaName).append("''' este o ")
+                    .append("{{Ill-wd|Q104841013|3=hromadă}} în ")
+                    .append("{{Ill-wd|").append(hromada.raion.getId()).append("}}, ")
+                    .append("[[regiunea ").append(hromada.regionName)
+                    .append("]], [[Ucraina]].\n")
+                    .append("{{Introducere așezare}}\n\n")
+                    .append("Ea cuprinde satele: ")
+                    .append(formatHromadaSettlements(hromada)).append("\n\n")
+                    .append("[[Categorie:Hromade în raionul ")
+                    .append(hromada.raionName).append(", ")
+                    .append(hromada.regionName).append("]]");
+            return text.toString();
+        }
+
+        private static String formatHromadaSettlements(NewHromadaData hromada) {
+            Set<String> capitals = Optional.ofNullable(hromada.entity.getBestClaims(P36))
+                    .orElse(Collections.emptySet()).stream()
+                    .filter(claim -> claim.getValue() instanceof Item)
+                    .map(claim -> ((Item) claim.getValue()).getEnt().getId())
+                    .collect(java.util.stream.Collectors.toSet());
+            List<String> items = hromada.settlements.values().stream()
+                    .sorted((first, second) -> ROMANIAN_COLLATOR.compare(first.name(), second.name()))
+                    .map(settlement -> "{{Ill-wd|" + settlement.entity().getId()
+                            + "|3=" + settlement.name() + "}}"
+                            + (capitals.contains(settlement.entity().getId()) ? " (reședința)" : ""))
+                    .toList();
+            if (items.size() < 10) {
+                return joinWithAnd(items) + ".";
+            }
+            return "\n{{Coloane-start|num=2}}\n* "
+                    + String.join("\n* ", items)
+                    + "\n{{Coloane-sfârsit}}";
+        }
+
+        static RuleBasedCollator createRomanianCollator() {
+            try {
+                return new RuleBasedCollator(ROMANIAN_COLLATION_RULES);
+            } catch (ParseException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
+    static boolean isFormerDistrict(Entity entity) {
+        Set<Claim> instanceOfClaims = entity.getClaims(P31);
+        return instanceOfClaims != null && instanceOfClaims.stream()
+                .anyMatch(claim -> claim.getValue() instanceof Item item
+                        && FORMER_DISTRICT_QID.equals(item.getEnt().getId()));
     }
 
     private void processOldRaions(String regionName) {
@@ -1376,7 +1597,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 + intro.substring(leadParagraph.end());
     }
 
-    private static LeadParagraph findLeadParagraph(String intro, String entityTypePhrase) {
+    static LeadParagraph findLeadParagraph(String intro, String entityTypePhrase) {
         Pattern entityTypePattern = historicalEntityTypePattern(entityTypePhrase);
         int searchFrom = 0;
         while (searchFrom < intro.length()) {
@@ -1408,11 +1629,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 : "hromadelor " + joinWithAnd(names);
     }
 
-    private static String extractHromadaProperName(String label) {
-        String[] words = label.trim().split("\\s+");
-        if (words.length < 2 || !words[0].toLowerCase().startsWith("hromad")) {
-            return label.trim();
-        }
+    static String extractHromadaProperName(String label) {
+        String cleaned = label.trim().replaceFirst(
+                "(?iu)^(?:hromad[aă]?|comunitatea(?:\\s+teritorială)?|comuna)"
+                        + "(?:\\s+(?:teritorială|urbană|rurală|de așezare))*\\s+",
+                "");
+        String[] words = cleaned.split("\\s+");
         for (int index = 1; index < words.length; index++) {
             String word = words[index];
             int codePoint = word.codePointAt(0);
@@ -1420,7 +1642,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 return String.join(" ", java.util.Arrays.copyOfRange(words, index, words.length));
             }
         }
-        return words[words.length - 1];
+        return cleaned;
     }
 
     private static String formatNewRaions(Iterable<RaionSuccessor> successors) {
@@ -1436,7 +1658,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         return "raioanele " + joinWithAnd(links);
     }
 
-    private static String joinWithAnd(List<String> values) {
+    static String joinWithAnd(List<String> values) {
         if (values.size() < 2) {
             return values.isEmpty() ? "" : values.get(0);
         }
@@ -1444,7 +1666,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 + " și " + values.get(values.size() - 1);
     }
 
-    private static HistoricalName parseHistoricalName(String firstLine, String entityTypePhrase) {
+    static HistoricalName parseHistoricalName(String firstLine, String entityTypePhrase) {
         int boldEnd = firstLine.indexOf("'''", 3);
         if (boldEnd < 0) {
             return null;
@@ -1494,7 +1716,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         return -1;
     }
 
-    private static String wikilinkTarget(String wikilink) {
+    static String wikilinkTarget(String wikilink) {
         if (wikilink == null || !wikilink.startsWith("[[") || !wikilink.endsWith("]]")) {
             return null;
         }
@@ -1513,6 +1735,23 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
     private record HromadaData(Entity entity, String name) {}
 
+    private static final class NewHromadaData {
+        private final Entity entity;
+        private final Entity raion;
+        private final String raionName;
+        private final String regionName;
+        private final Map<String, HromadaSettlement> settlements = new LinkedHashMap<>();
+
+        private NewHromadaData(Entity entity, Entity raion, String raionName, String regionName) {
+            this.entity = entity;
+            this.raion = raion;
+            this.raionName = raionName;
+            this.regionName = regionName;
+        }
+    }
+
+    private record HromadaSettlement(Entity entity, String name) {}
+
     private static final class OldRaionData {
         private final String title;
         private final Map<String, RaionSuccessor> successors = new LinkedHashMap<>();
@@ -1525,10 +1764,10 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
     private record RaionSuccessor(Entity entity, String name) {}
 
-    private record HistoricalName(String name, String bracketContent, String remainder,
+    record HistoricalName(String name, String bracketContent, String remainder,
             String trailingText) {}
 
-    private record LeadParagraph(int start, int end, String text) {}
+    record LeadParagraph(int start, int end, String text) {}
 
     /**
      * Walks up the P131 chain to find an ancestor Entity whose ro label contains the given keyword.

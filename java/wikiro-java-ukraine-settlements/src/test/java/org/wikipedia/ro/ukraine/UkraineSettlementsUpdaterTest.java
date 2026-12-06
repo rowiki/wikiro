@@ -1,0 +1,148 @@
+package org.wikipedia.ro.ukraine;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+
+import java.util.List;
+import java.util.regex.Pattern;
+
+import org.junit.jupiter.api.Test;
+import org.wikibase.data.Claim;
+import org.wikibase.data.Entity;
+import org.wikibase.data.Item;
+import org.wikibase.data.Property;
+import org.wikibase.Wikibase;
+import org.wikipedia.Wiki;
+
+class UkraineSettlementsUpdaterTest {
+
+    @Test
+    void pureUnitTestsDoNotCallWikipediaOrWikidata() {
+        Wiki wiki = mock(Wiki.class);
+        Wikibase wikidata = mock(Wikibase.class);
+        TestableUpdater updater = new TestableUpdater();
+        updater.setServices(wiki, wikidata);
+
+        UkraineSettlementsUpdater.joinWithAnd(List.of("A", "B"));
+        UkraineSettlementsUpdater.extractHromadaProperName("hromada rurală A");
+        UkraineSettlementsUpdater.wikilinkTarget("[[A]]");
+
+        verifyNoInteractions(wiki, wikidata);
+    }
+
+    @Test
+    void joinsListsWithRomanianConjunction() {
+        assertEquals("", UkraineSettlementsUpdater.joinWithAnd(List.of()));
+        assertEquals("A", UkraineSettlementsUpdater.joinWithAnd(List.of("A")));
+        assertEquals("A și B", UkraineSettlementsUpdater.joinWithAnd(List.of("A", "B")));
+        assertEquals("A, B și C", UkraineSettlementsUpdater.joinWithAnd(List.of("A", "B", "C")));
+    }
+
+    @Test
+    void stripsHromadaClassificationPrefixFromRomanianLabels() {
+        assertEquals("Lîp'eanka", UkraineSettlementsUpdater.extractHromadaProperName(
+                "Hromada rurală Lîp'eanka"));
+        assertEquals("Cernăuți", UkraineSettlementsUpdater.extractHromadaProperName(
+                "comunitatea teritorială Cernăuți"));
+        assertEquals("Șpola", UkraineSettlementsUpdater.extractHromadaProperName(
+                "hromada teritorială urbană Șpola"));
+        assertEquals("Nume simplu", UkraineSettlementsUpdater.extractHromadaProperName("Nume simplu"));
+    }
+
+    @Test
+    void usesRomanianCollationForDiacritics() {
+        List<String> names = List.of("Ștefan", "Zorilor", "Așezare", "Âncă", "Împărat", "Alba");
+        List<String> sorted = names.stream()
+                .sorted(UkraineSettlementsUpdater.createRomanianCollator())
+                .toList();
+        assertEquals(List.of("Âncă", "Alba", "Așezare", "Împărat", "Ștefan", "Zorilor"), sorted);
+    }
+
+    @Test
+    void recognizesLinkedAdministrativeTypesInLeadParagraph() {
+        String intro = "{{Infocaseta Așezare}}\n\n"
+                + "'''Monastîrîșce''' (în {{uk|Монастирищенський район}}) este un "
+                + "[[Raioanele Ucrainei|raion]] în [[regiunea Cerkasî]], [[Ucraina]]. "
+                + "Reședința sa este [[Monastîrîșce]].\n\n"
+                + "== Istorie ==";
+
+        UkraineSettlementsUpdater.LeadParagraph paragraph =
+                UkraineSettlementsUpdater.findLeadParagraph(intro, "un raion");
+        assertNotNull(paragraph);
+        assertTrue(paragraph.text().contains("[[Raioanele Ucrainei|raion]]"));
+
+        UkraineSettlementsUpdater.HistoricalName historical =
+                UkraineSettlementsUpdater.parseHistoricalName(paragraph.text(), "un raion");
+        assertNotNull(historical);
+        assertEquals("'''Monastîrîșce'''", historical.name());
+        assertEquals(" în [[regiunea Cerkasî]], [[Ucraina]]", historical.remainder());
+        assertTrue(historical.trailingText().contains("Reședința sa este"));
+    }
+
+    @Test
+    void replacesOnlyInitialAdministrativeSentence() {
+        String article = "{{Infocaseta Așezare\n|nume=X\n}}\n\n"
+                + "'''X''' (în {{uk|Ікс}}) este sat în [[Ucraina]]. "
+                + "Această informație istorică rămâne.\n\n"
+                + "== Demografie ==\nText";
+        String result = UkraineSettlementsUpdater.replaceInitialAdministrativePhrase(
+                article, "'''X''' ({{în limbi locale}}) este un sat din [[Ucraina]].");
+
+        assertTrue(result.contains(
+                "'''X''' ({{în limbi locale}}) este un sat din [[Ucraina]]. "
+                + "Această informație istorică rămâne."));
+        assertTrue(result.contains("== Demografie ==\nText"));
+        assertFalse(result.contains("'''X''' (în {{uk|Ікс}})"));
+        assertTrue(result.contains("Această informație istorică rămâne."));
+    }
+
+    @Test
+    void movesIntroductionTemplateAfterFirstParagraphAndBeforeNextSection() {
+        String article = "{{Infocaseta Așezare}}\n\n"
+                + "'''X''' este un sat.\n\n"
+                + "Al doilea paragraf.\n\n"
+                + "== Demografie ==\nText\n\n"
+                + "{{Introducere așezare}}";
+        String result = UkraineSettlementsUpdater.insertIntroductionTemplateAfterFirstParagraph(
+                article, article.indexOf("'''"));
+
+        int template = result.indexOf("{{Introducere așezare}}");
+        assertTrue(template > result.indexOf("'''X''' este un sat."));
+        assertTrue(template < result.indexOf("== Demografie =="));
+        assertEquals(1, result.split(Pattern.quote("{{Introducere așezare}}"), -1).length - 1);
+    }
+
+    @Test
+    void extractsWikilinkTargets() {
+        assertEquals("Comuna X, Y",
+                UkraineSettlementsUpdater.wikilinkTarget("[[Comuna X, Y]]"));
+        assertEquals("Comuna X, Y",
+                UkraineSettlementsUpdater.wikilinkTarget("[[Comuna X, Y|comuna X]]"));
+        assertEquals(null, UkraineSettlementsUpdater.wikilinkTarget("plain text"));
+    }
+
+    @Test
+    void identifiesFormerDistrictClaims() {
+        Entity district = new Entity("Q1");
+        Property instanceOf = new Property("P31");
+        district.addClaim(instanceOf, new Claim(
+                instanceOf, new Item(new Entity("Q114072597"))));
+        assertTrue(UkraineSettlementsUpdater.isFormerDistrict(district));
+
+        Entity modernDistrict = new Entity("Q2");
+        modernDistrict.addClaim(instanceOf, new Claim(
+                instanceOf, new Item(new Entity("Q123"))));
+        assertFalse(UkraineSettlementsUpdater.isFormerDistrict(modernDistrict));
+    }
+
+    private static final class TestableUpdater extends UkraineSettlementsUpdater {
+        private void setServices(Wiki wiki, Wikibase wikidata) {
+            this.wiki = wiki;
+            this.dwiki = wikidata;
+        }
+    }
+}
