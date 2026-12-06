@@ -1,5 +1,8 @@
 # Created by https://www.gitignore.io/api/vim,linux,maven,windows,eclipse,notepadpp,intellij+iml
 
+# VS Code launch/task configs may contain locally-filled-in credentials (env vars) -- never commit them.
+.vscode/
+
 ### Eclipse ###
 
 .metadata

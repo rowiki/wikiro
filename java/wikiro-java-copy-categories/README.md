@@ -3,8 +3,8 @@
 Creates a missing category on ro.wikipedia, modelled on an existing en.wikipedia category.
 
 ```
-mvn install:install-file -Dfile=wikiro-java-utils-1_10.jar -DgroupId=org.wikipedia.ro.java \
-    -DartifactId=wikiro-java-utils -Dversion=1.10 -Dpackaging=jar -DpomFile=<pom extracted from the jar>
+(cd ../wikiro-java-parent && mvn install)
+(cd ../wikiro-java-utils && mvn install)
 mvn package
 java -cp target/classes:<deps> org.wikipedia.ro.java.CopyCategories "Categorie:Nume nou" Q12345
 ```

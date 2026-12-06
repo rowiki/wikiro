@@ -55,14 +55,15 @@ public class Graph2ChartMigrator extends AbstractExecutable
         List<String> demoSubpages = wiki.listPages("Format:Grafic demografie/", null, Wiki.ALL_NAMESPACES, -1, -1, false);
         for (String demoSubpage : demoSubpages)
         {
-            //migrateOnePage(demoSubpage);
+            migrateOnePage(demoSubpage);
         }
-        //migrateOnePage("Format:Grafic demografie/Aluniș");
-        //migrateOnePage("Format:Grafic demografie/Alba Iulia");
-        migrateOnePage("Format:Grafic demografie/Peschiera del Garda");
-        //migrateOnePage("Format:Grafic demografie/Bălan");
-        //migrateOnePage("Format:Grafic demografie/Constanța");
-        
+        /*
+        migrateOnePage("Format:Grafic demografie/Affile");
+        migrateOnePage("Format:Grafic demografie/Aghireșu");
+        migrateOnePage("Format:Grafic demografie/Bee");
+        migrateOnePage("Format:Grafic demografie/Beiuș");
+        migrateOnePage("Format:Grafic demografie/Bacău");
+        */
     }
 
     private void migrateOnePage(String demographyPage)
