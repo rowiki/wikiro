@@ -4,23 +4,23 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
-import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import java.util.List;
 import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.Test;
-import org.wikipedia.ro.translit.IcuTransliterationService;
+import org.wikibase.Wikibase;
 import org.wikibase.data.Claim;
 import org.wikibase.data.Entity;
 import org.wikibase.data.Item;
 import org.wikibase.data.Property;
 import org.wikibase.data.Rank;
-import org.wikibase.Wikibase;
 import org.wikipedia.Wiki;
+import org.wikipedia.ro.translit.IcuTransliterationService;
 
 class UkraineSettlementsUpdaterTest {
 
@@ -68,11 +68,13 @@ class UkraineSettlementsUpdaterTest {
 
     @Test
     void recognizesLinkedAdministrativeTypesInLeadParagraph() {
-        String intro = "{{Infocaseta Așezare}}\n\n"
-                + "'''Monastîrîșce''' (în {{uk|Монастирищенський район}}) este un "
-                + "[[Raioanele Ucrainei|raion]] în [[regiunea Cerkasî]], [[Ucraina]]. "
-                + "Reședința sa este [[Monastîrîșce]].\n\n"
-                + "== Istorie ==";
+        String intro = """
+                {{Infocaseta Așezare}}
+
+                '''Monastîrîșce''' (în {{uk|Монастирищенський район}}) este un [[Raioanele Ucrainei|raion]] în [[regiunea Cerkasî]], [[Ucraina]]. Reședința sa este [[Monastîrîșce]].
+
+                == Istorie ==
+                """;
 
         UkraineSettlementsUpdater.LeadParagraph paragraph =
                 UkraineSettlementsUpdater.findLeadParagraph(intro, "un raion");
@@ -89,11 +91,11 @@ class UkraineSettlementsUpdaterTest {
 
     @Test
     void recognizesOldRaionIntroWithIndependentCapital() {
-        String intro = "{{Infocaseta Așezare}}\n\n"
-                + "'''Kaniv''' (în {{uk|Канівський район|Kanivskîi raion}}) este un "
-                + "[[Raioanele Ucrainei|raion]] în [[Regiunea Cerkasî|regiunea Cerkasî]], "
-                + "[[Ucraina]]. Reședința sa este orașul regional [[Kaniv|Kaniv]], "
-                + "care nu aparține raionului.";
+        String intro = """
+                {{Infocaseta Așezare}}
+
+                '''Kaniv''' (în {{uk|Канівський район|Kanivskîi raion}}) este un [[Raioanele Ucrainei|raion]] în [[Regiunea Cerkasî|regiunea Cerkasî]], [[Ucraina]]. Reședința sa este orașul regional [[Kaniv|Kaniv]], care nu aparține raionului.
+                """;
 
         UkraineSettlementsUpdater.LeadParagraph paragraph =
                 UkraineSettlementsUpdater.findLeadParagraph(intro, "un raion");
@@ -109,10 +111,16 @@ class UkraineSettlementsUpdaterTest {
 
     @Test
     void replacesOnlyInitialAdministrativeSentence() {
-        String article = "{{Infocaseta Așezare\n|nume=X\n}}\n\n"
-                + "'''X''' (în {{uk|Ікс}}) este sat în [[Ucraina]]. "
-                + "Această informație istorică rămâne.\n\n"
-                + "== Demografie ==\nText";
+        String article = """
+                {{Infocaseta Așezare
+                |nume=X
+                }}
+
+                '''X''' (în {{uk|Ікс}}) este sat în [[Ucraina]]. Această informație istorică rămâne.
+
+                == Demografie ==
+                Text
+                """;
         String result = UkraineSettlementsUpdater.replaceInitialAdministrativePhrase(
                 article, "'''X''' ({{în limbi locale}}) este un sat din [[Ucraina]].");
 
@@ -126,11 +134,18 @@ class UkraineSettlementsUpdaterTest {
 
     @Test
     void movesIntroductionTemplateAfterFirstParagraphAndBeforeNextSection() {
-        String article = "{{Infocaseta Așezare}}\n\n"
-                + "'''X''' este un sat.\n\n"
-                + "Al doilea paragraf.\n\n"
-                + "== Demografie ==\nText\n\n"
-                + "{{Introducere așezare}}";
+        String article = """
+                {{Infocaseta Așezare}}
+
+                '''X''' este un sat.
+
+                Al doilea paragraf.
+
+                == Demografie ==
+                Text
+
+                {{Introducere așezare}}
+                """;
         String result = UkraineSettlementsUpdater.insertIntroductionTemplateAfterFirstParagraph(
                 article, article.indexOf("'''"));
 
