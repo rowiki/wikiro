@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -37,6 +39,22 @@ class UkraineSettlementsUpdaterTest {
         UkraineSettlementsUpdater.wikilinkTarget("[[A]]");
 
         verifyNoInteractions(wiki, wikidata);
+    }
+
+    @Test
+    void dryRunDoesNotMoveRaionArticles() throws Exception {
+        Wiki wiki = mock(Wiki.class);
+        TestableUpdater updater = new TestableUpdater();
+        updater.setServices(wiki, mock(Wikibase.class));
+        System.clearProperty("ukraine.updater.applyChanges");
+
+        updater.applyArticleMove("Raionul Test, Regiune",
+                "Raionul Test (pre-2020), Regiune", "test");
+
+        verify(wiki, never()).move(
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyString());
     }
 
     @Test
@@ -249,6 +267,21 @@ class UkraineSettlementsUpdaterTest {
     }
 
     @Test
+    void prefersOfficialUkrainianNameForHromadaIntro() {
+        Entity hromada = new Entity("Q1");
+        hromada.addLabel("uk", "Fallback label");
+        Property officialName = new Property("P1448");
+        Claim claim = new Claim(officialName,
+                new org.wikibase.data.LanguageString("uk", "Стеблівська селищна громада"));
+        claim.setId("official-name");
+        claim.setRank(Rank.PREFERRED);
+        hromada.addClaim(officialName, claim);
+
+        assertEquals("Стеблівська селищна громада",
+                UkraineSettlementsUpdater.preferredUkrainianName(hromada));
+    }
+
+    @Test
     void classifiesSettlementsBySpecificTypeBeforeGenericHumanSettlement() {
         Entity village = new Entity("Q1");
         addItemClaim(village, "P31", "Q486972");
@@ -275,6 +308,9 @@ class UkraineSettlementsUpdaterTest {
         assertEquals(UkraineSettlementsUpdater.SettlementType.VILLAGE,
                 UkraineSettlementsUpdater.classifySettlement(village));
         assertEquals("Q21672098", UkraineSettlementsUpdater.normalizeQid("21672098"));
+        Entity raion = new Entity("Q2");
+        addItemClaim(raion, "P31", "1267632");
+        assertTrue(UkraineSettlementsUpdater.hasInstanceOf(raion, "Q1267632"));
     }
 
     @Test
@@ -304,6 +340,15 @@ class UkraineSettlementsUpdaterTest {
                 UkraineSettlementsUpdater.formatSettlementGroupSummary(
                         UkraineSettlementsUpdater.SettlementType.VILLAGE,
                         "satele", "A și B", false));
+    }
+
+    @Test
+    void buildsHistoricalRaionTitleBeforeNewArticleCreation() {
+        assertEquals("Raionul Jașkiv (pre-2020), Cerkasî",
+                UkraineSettlementsUpdater.historicalRaionTitle(
+                        "Raionul Jașkiv, Cerkasî"));
+        assertEquals("Raionul Test (pre-2020)",
+                UkraineSettlementsUpdater.historicalRaionTitle("Raionul Test"));
     }
 
     private static void addItemClaim(Entity entity, String propertyId, String targetId) {
