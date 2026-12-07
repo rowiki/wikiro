@@ -1390,7 +1390,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 String enumeration = summarized
                         ? links.size() + " " + (type == SettlementType.VILLAGE ? "sate" : "cătune")
                         : joinWithAnd(links);
-                summaryParts.add(label + " " + enumeration);
+                summaryParts.add(formatSettlementGroupSummary(
+                        type, label, enumeration, summarized));
                 if (summarized) {
                     detailParagraphs.add(capitalize(type.plural()) + " comunei sunt:\n"
                             + "{{Coloane-start|num=2}}\n* "
@@ -1399,6 +1400,11 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 }
             }
             return new HromadaComposition(joinWithAnd(summaryParts, "; "), detailParagraphs);
+        }
+
+        static String formatSettlementGroupSummary(
+                SettlementType type, String label, String enumeration, boolean summarized) {
+            return summarized ? enumeration : label + " " + enumeration;
         }
 
         static SettlementType classifySettlement(Entity settlement) {

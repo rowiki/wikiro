@@ -292,6 +292,20 @@ class UkraineSettlementsUpdaterTest {
                 UkraineSettlementsUpdater.classifySettlement(settlement));
     }
 
+    @Test
+    void summarizesLargeVillageGroupWithoutRepeatingLabel() {
+        String composition = UkraineSettlementsUpdater.formatSettlementGroupSummary(
+                UkraineSettlementsUpdater.SettlementType.VILLAGE,
+                "satele", "7 sate", true);
+        assertEquals("7 sate", composition);
+        assertFalse(composition.contains("satele 7 sate"));
+
+        assertEquals("satele A și B",
+                UkraineSettlementsUpdater.formatSettlementGroupSummary(
+                        UkraineSettlementsUpdater.SettlementType.VILLAGE,
+                        "satele", "A și B", false));
+    }
+
     private static void addItemClaim(Entity entity, String propertyId, String targetId) {
         Property property = new Property(propertyId);
         Claim claim = new Claim(property, new Item(new Entity(targetId)));
