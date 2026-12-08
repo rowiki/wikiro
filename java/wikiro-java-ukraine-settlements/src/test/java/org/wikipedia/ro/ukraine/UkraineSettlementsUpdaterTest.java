@@ -175,6 +175,62 @@ class UkraineSettlementsUpdaterTest {
     }
 
     @Test
+    void normalizesLeadOfExistingGeneratedArticle() {
+        String existing = "Text înainte\n\n"
+                + "'''Veche''' este veche.\n\n"
+                + "Conținut păstrat.\n\n{{Introducere așezare}}\n\n== Istorie ==";
+        String generated = "{{Infocaseta Așezare}}\n"
+                + "'''Nou''' (în {{langx|uk|Новий|auto-transl=yes}}) este nou.\n"
+                + "{{Introducere așezare}}\n\nGenerated remainder";
+
+        String normalized = UkraineSettlementsUpdater.normalizeExistingArticleLead(
+                existing, generated);
+
+        assertTrue(normalized.startsWith("{{Infocaseta Așezare}}"));
+        assertTrue(normalized.contains(
+                "'''Nou''' (în {{langx|uk|Новий|auto-transl=yes}}) este nou.\n"
+                + "{{Introducere așezare}}"));
+        assertTrue(normalized.contains("Conținut păstrat."));
+        assertTrue(normalized.contains("== Istorie =="));
+        assertFalse(normalized.contains("Generated remainder"));
+        assertEquals(1,
+                normalized.split(Pattern.quote("{{Introducere așezare}}"), -1).length - 1);
+    }
+
+    @Test
+    void keepsHistorySentenceWhenNormalizingNewRaionArticle() {
+        String existing = "{{Infocaseta Așezare\n|tip=Raion\n}}\n\n"
+                + "'''Raion nou''' este un raion.\n"
+                + "{{Introducere așezare}}\n\n== Note ==";
+        String generated = "{{Infocaseta Așezare}}\n"
+                + "A fost înființat în 2020 pe teritoriile fostului raion [[Veche]].\n"
+                + "'''Raion nou''' este un raion.\n"
+                + "{{Introducere așezare}}\n\n== Note ==";
+
+        String normalized = UkraineSettlementsUpdater.normalizeExistingArticleLead(
+                existing, generated);
+
+        assertTrue(normalized.contains(
+                "A fost înființat în 2020 pe teritoriile fostului raion [[Veche]].\n"
+                + "'''Raion nou''' este un raion.\n"
+                + "{{Introducere așezare}}"));
+    }
+
+    @Test
+    void preservesExistingParameterizedInfoboxWhenNormalizingLead() {
+        String existing = "{{Infocaseta Așezare\n|tip=Raion\n}}\n\n"
+                + "'''Veche''' este veche.\n\n== Note ==";
+        String generated = "{{Infocaseta Așezare}}\n"
+                + "'''Nou''' este nou.\n{{Introducere așezare}}";
+
+        String normalized = UkraineSettlementsUpdater.normalizeExistingArticleLead(
+                existing, generated);
+
+        assertTrue(normalized.startsWith("{{Infocaseta Așezare\n|tip=Raion\n}}"));
+        assertEquals(1, normalized.split(Pattern.quote("{{Infocaseta Așezare"), -1).length - 1);
+    }
+
+    @Test
     void extractsWikilinkTargets() {
         assertEquals("Comuna X, Y",
                 UkraineSettlementsUpdater.wikilinkTarget("[[Comuna X, Y]]"));
@@ -349,6 +405,10 @@ class UkraineSettlementsUpdaterTest {
                         "Raionul Jașkiv, Cerkasî"));
         assertEquals("Raionul Test (pre-2020)",
                 UkraineSettlementsUpdater.historicalRaionTitle("Raionul Test"));
+        assertEquals("fostului raion",
+                UkraineSettlementsUpdater.pluralizeRaionIntro(1));
+        assertEquals("fostelor raioane",
+                UkraineSettlementsUpdater.pluralizeRaionIntro(2));
     }
 
     private static void addItemClaim(Entity entity, String propertyId, String targetId) {
