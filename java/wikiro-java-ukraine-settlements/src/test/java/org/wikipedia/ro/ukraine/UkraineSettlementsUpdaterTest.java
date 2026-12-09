@@ -22,6 +22,7 @@ import org.wikibase.data.Item;
 import org.wikibase.data.Property;
 import org.wikibase.data.Rank;
 import org.wikibase.data.Time;
+import org.wikibase.data.LanguageString;
 import org.wikipedia.Wiki;
 import org.wikipedia.ro.translit.IcuTransliterationService;
 
@@ -203,16 +204,16 @@ class UkraineSettlementsUpdaterTest {
                 + "'''Raion nou''' este un raion.\n"
                 + "{{Introducere așezare}}\n\n== Note ==";
         String generated = "{{Infocaseta Așezare}}\n"
-                + "A fost înființat în 2020 pe teritoriile fostului raion [[Veche]].\n"
                 + "'''Raion nou''' este un raion.\n"
+                + "A fost înființat în 2020 pe teritoriile fostului raion [[Veche]].\n"
                 + "{{Introducere așezare}}\n\n== Note ==";
 
         String normalized = UkraineSettlementsUpdater.normalizeExistingArticleLead(
                 existing, generated);
 
         assertTrue(normalized.contains(
-                "A fost înființat în 2020 pe teritoriile fostului raion [[Veche]].\n"
-                + "'''Raion nou''' este un raion.\n"
+                "'''Raion nou''' este un raion.\n"
+                + "A fost înființat în 2020 pe teritoriile fostului raion [[Veche]].\n"
                 + "{{Introducere așezare}}"));
     }
 
@@ -270,6 +271,32 @@ class UkraineSettlementsUpdaterTest {
         numericFormerDistrict.addClaim(instanceOf, new Claim(
                 instanceOf, new Item(new Entity("114072597"))));
         assertTrue(UkraineSettlementsUpdater.isFormerDistrict(numericFormerDistrict));
+    }
+
+    @Test
+    void usesCurrentOfficialUkrainianNameBeforeRaionCapital() {
+        Entity raion = new Entity("Q2996148");
+        Property officialName = new Property("P1448");
+        Claim current = new Claim(officialName,
+                new LanguageString("uk", "Переяслав-Хмельницький район"));
+        current.setId("current");
+        current.setRank(Rank.NORMAL);
+        raion.addClaim(officialName, current);
+        Claim historical = new Claim(officialName,
+                new LanguageString("uk", "Переяславський район"));
+        historical.setId("historical");
+        historical.setRank(Rank.NORMAL);
+        historical.addQualifier(new Property("P582"), new Time(1944));
+        raion.addClaim(officialName, historical);
+
+        IcuTransliterationService transliteration = mock(IcuTransliterationService.class);
+        when(transliteration.transliterate("Переяслав-Хмельницький", "uk"))
+                .thenReturn("Pereiaslav-Hmelnițkîi");
+        TestableUpdater updater = new TestableUpdater();
+        updater.setTransliterationService(transliteration);
+
+        assertEquals("Pereiaslav-Hmelnițkîi",
+                updater.currentOfficialUkrainianRaionName(raion));
     }
 
     @Test

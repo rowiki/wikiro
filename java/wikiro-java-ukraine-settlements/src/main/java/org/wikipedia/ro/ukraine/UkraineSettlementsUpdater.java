@@ -40,13 +40,13 @@ import org.wikibase.data.Sitelink;
 import org.wikibase.data.Snak;
 import org.wikibase.data.Time;
 import org.wikipedia.Wiki;
+import org.wikipedia.ro.cache.WikidataEntitiesCache;
 import org.wikipedia.ro.model.WikiTemplate;
 import org.wikipedia.ro.parser.ParseResult;
 import org.wikipedia.ro.parser.WikiTemplateParser;
 import org.wikipedia.ro.translit.IcuTransliterationService;
 import org.wikipedia.ro.utility.AbstractExecutable;
 import org.wikipedia.ro.utils.LinkUtils;
-import org.wikipedia.ro.cache.WikidataEntitiesCache;
 
 import com.github.difflib.DiffUtils;
 import com.github.difflib.UnifiedDiffUtils;
@@ -389,8 +389,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         String oldRaionLink = extractMatch(OLD_RAION_LINK_PATTERN, intro);
         boolean wasOldResidence = RESIDENCE_PATTERN.matcher(intro).find();
         registerOldCommune(oldCommuneLink, wdEntity, hromadaEntity, hromadaName, pageName);
-        registerOldRaion(oldRaionLink, wdEntity, raionEntity, raionName);
-        registerNewRaion(raionEntity, raionName, regionName, wdEntity);
+        try {
+            registerOldRaion(oldRaionLink, wdEntity, raionEntity, raionName);
+            registerNewRaion(raionEntity, raionName, regionName, wdEntity);
+        } catch (WikibaseException e) {
+            System.err.printf("Could not resolve historical raion for %s: %s%n", pageName, e.getMessage());
+        }
         registerNewHromada(hromadaEntity, raionEntity, raionName, wdEntity,
                 settlementName, regionName);
 
@@ -856,7 +860,10 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             return existingName;
         }
 
-        String calculatedName = findRaionNamingName(raionEntity, regionName);
+        String calculatedName = currentOfficialUkrainianRaionName(raionEntity);
+        if (calculatedName == null) {
+            calculatedName = findRaionNamingName(raionEntity, regionName);
+        }
         if (calculatedName == null) {
             calculatedName = transliterateRaionLabel(raionEntity);
         }
@@ -873,6 +880,28 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     + "\" vs calculated name=\"" + calculatedName + "\"");
         }
         return calculatedName;
+    }
+
+    String currentOfficialUkrainianRaionName(Entity raionEntity) {
+        if (raionEntity == null) {
+            return null;
+        }
+        Set<Claim> officialNames = raionEntity.getClaims(P1448);
+        String officialName = officialNames == null ? null : officialNames.stream()
+                .filter(claim -> claim.getValue() instanceof LanguageString name
+                        && "uk".equals(name.getLanguage()))
+                .filter(claim -> !claim.getQualifiers().containsKey(P582))
+                .sorted(Comparator.comparing(Claim::getRank).reversed())
+                .map(claim -> ((LanguageString) claim.getValue()).getText())
+                .findFirst()
+                .orElse(null);
+        if (officialName == null) {
+            return null;
+        }
+        String cleanName = substringBefore(officialName, ",").trim()
+                .replaceFirst("(?iu)^район\\s+", "")
+                .replaceFirst("(?iu)\\s+район$", "");
+        return trimToNull(transliterationService.transliterate(cleanName, "uk"));
     }
 
     private String findRaionNamingName(Entity raionEntity, String regionName) {
@@ -1287,7 +1316,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     }
 
     private void registerOldRaion(String oldRaionLink, Entity settlementEntity,
-            Entity newRaionEntity, String newRaionName) {
+            Entity newRaionEntity, String newRaionName) throws IOException, WikibaseException {
         String title = wikilinkTarget(oldRaionLink);
         if (title == null || newRaionEntity == null || newRaionName == null
                 || isFormerDistrict(newRaionEntity)) {
@@ -1304,10 +1333,16 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             return;
         }
         for (Claim claim : administrativeClaims) {
-            if (claim.getValue() instanceof Item item
-                    && claim.getQualifiers().containsKey(P582)
-                    && !item.getEnt().getId().equals(newRaionEntity.getId())) {
-                oldRaion.historicalEntityIds.add(item.getEnt().getId());
+            if (!(claim.getValue() instanceof Item historicalParent)
+                    || !claim.getQualifiers().containsKey(P582)
+                    || normalizeQid(historicalParent.getEnt().getId())
+                            .equals(normalizeQid(newRaionEntity.getId()))) {
+                continue;
+            }
+            Entity oldRaionEntity = findFormerRaion(
+                    getWikidataEntity(historicalParent.getEnt()), 3);
+            if (oldRaionEntity != null) {
+                oldRaion.historicalEntityIds.add(oldRaionEntity.getId());
             }
         }
     }
@@ -1327,7 +1362,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         }
 
     private void registerNewRaion(Entity raionEntity, String raionName, String regionName,
-            Entity settlementEntity) {
+            Entity settlementEntity) throws IOException, WikibaseException {
         if (raionEntity == null || raionName == null
                 || isFormerDistrict(raionEntity)
                 || !wasEstablishedFrom2020(raionEntity)) {
@@ -1343,13 +1378,45 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             return;
         }
         for (Claim claim : administrativeClaims) {
-            if (claim.getValue() instanceof Item item
-                    && claim.getQualifiers().containsKey(P582)
-                    && !normalizeQid(item.getEnt().getId())
+            if (!(claim.getValue() instanceof Item historicalParent)
+                    || !claim.getQualifiers().containsKey(P582)
+                    || normalizeQid(historicalParent.getEnt().getId())
                             .equals(normalizeQid(raionEntity.getId()))) {
-                raion.oldRaionIds.add(normalizeQid(item.getEnt().getId()));
+                continue;
+            }
+            Entity oldRaionEntity = findFormerRaion(
+                    getWikidataEntity(historicalParent.getEnt()), 3);
+            if (oldRaionEntity != null) {
+                raion.oldRaionIds.add(normalizeQid(oldRaionEntity.getId()));
             }
         }
+    }
+
+    private Entity findFormerRaion(Entity entity, int maxDepth)
+            throws IOException, WikibaseException {
+        if (entity == null || maxDepth < 0) {
+            return null;
+        }
+        if (isFormerDistrict(entity)) {
+            return entity;
+        }
+        if (maxDepth == 0) {
+            return null;
+        }
+        Set<Claim> parentClaims = entity.getBestClaims(P131);
+        if (parentClaims == null) {
+            return null;
+        }
+        for (Claim parentClaim : parentClaims) {
+            if (parentClaim.getValue() instanceof Item parentItem) {
+                Entity result = findFormerRaion(
+                        getWikidataEntity(parentItem.getEnt()), maxDepth - 1);
+                if (result != null) {
+                    return result;
+                }
+            }
+        }
+        return null;
     }
 
     private static boolean wasEstablishedFrom2020(Entity raion) {
@@ -1382,15 +1449,19 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 if (newRaion == null) {
                     continue;
                 }
-                newRaion.oldRaionIds.addAll(oldRaion.historicalEntityIds.stream()
+                Set<String> validatedOldRaionIds = oldRaion.historicalEntityIds.stream()
                         .map(UkraineSettlementsUpdater::normalizeQid)
-                        .collect(java.util.stream.Collectors.toSet()));
+                        .filter(newRaion.oldRaionIds::contains)
+                        .collect(java.util.stream.Collectors.toSet());
+                newRaion.oldRaionIds.addAll(validatedOldRaionIds);
                 String oldRaionName = historicalRaionNameFromTitle(oldRaion.title);
-                for (String oldRaionId : oldRaion.historicalEntityIds) {
+                for (String oldRaionId : validatedOldRaionIds) {
                     newRaion.oldRaionsById.put(
                             normalizeQid(oldRaionId), oldRaionName);
                 }
-                newRaion.oldRaionTitles.add(oldRaion.title);
+                if (!validatedOldRaionIds.isEmpty()) {
+                    newRaion.oldRaionTitles.add(oldRaion.title);
+                }
             }
         }
     }
@@ -1471,12 +1542,6 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         StringBuilder text = new StringBuilder("{{Infocaseta Așezare}}\n");
         Long inceptionYear = firstQualifierYear(raion.entity.getBestClaims(P571), null);
         String oldRaions = formatOldRaionsForNewArticle(raion);
-        text.append("A fost înființat în ")
-                .append(inceptionYear != null ? inceptionYear : 2020);
-        if (oldRaions != null) {
-            text.append(" pe ").append(oldRaions);
-        }
-        text.append(".\n");
         text.append("'''").append(raion.name).append("'''");
         if (ukrainianName != null) {
             text.append(" (în {{langx|uk|").append(ukrainianName)
@@ -1489,6 +1554,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     .append(capital.getId()).append("|3=")
                     .append(capitalName).append("}}.");
         }
+        text.append("\nA fost înființat în ")
+                .append(inceptionYear != null ? inceptionYear : 2020);
+        if (oldRaions != null) {
+            text.append(" pe ").append(oldRaions);
+        }
+        text.append(".");
         text.append("\n{{Introducere așezare}}")
                 .append("\n\n== Note ==\n<references/>")
                 .append("\n\n{{Ciot-geo-Ucraina}}")
@@ -1511,8 +1582,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             try {
                 Entity entity = getWikidataEntity(normalizedId);
                 String name = resolveHistoricalRaionName(entity, raion.regionName);
-                if (entity != null && name != null) {
+                if (entity != null && isFormerDistrict(entity) && name != null) {
                     oldRaions.add(new RaionReference(normalizeQid(entity.getId()), name));
+                } else {
+                    newRaionsReport.println("WARNING " + raion.entity.getId()
+                            + ": ignored " + normalizedId
+                            + " because it is not P31=Q114072597");
                 }
             } catch (IOException | WikibaseException e) {
                 newRaionsReport.println("WARNING " + raion.entity.getId()
@@ -1526,7 +1601,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 try {
                     Entity entity = getWikidataEntityByArticle("rowiki", title);
                     String name = resolveHistoricalRaionName(entity, raion.regionName);
-                    if (entity != null && name != null) {
+                    if (entity != null && isFormerDistrict(entity) && name != null) {
                         oldRaions.add(new RaionReference(normalizeQid(entity.getId()), name));
                     }
                 } catch (IOException | WikibaseException e) {
