@@ -300,6 +300,23 @@ class UkraineSettlementsUpdaterTest {
     }
 
     @Test
+    void oldRaionPrefersRomanianLabel() {
+        Entity raion = new Entity("Q2996148");
+        raion.addLabel("ro", "Raionul Pereiaslav-Hmelnițki");
+        raion.addLabel("uk", "Переяслав-Хмельницький район");
+        Property instanceOf = new Property("P31");
+        Claim oldRaion = new Claim(instanceOf, new Item(new Entity("Q114072597")));
+        oldRaion.setId("old-raion");
+        oldRaion.setRank(Rank.NORMAL);
+        raion.addClaim(instanceOf, oldRaion);
+
+        UkraineSettlementsUpdater updater = new UkraineSettlementsUpdater();
+
+        assertEquals("Pereiaslav-Hmelnițki",
+                updater.computeRaionName(raion, "Kiev"));
+    }
+
+    @Test
     void excludesFormerDistrictsWhenFormattingRaionSuccessors() {
         Entity former = new Entity("Q2215622");
         Property instanceOf = new Property("P31");

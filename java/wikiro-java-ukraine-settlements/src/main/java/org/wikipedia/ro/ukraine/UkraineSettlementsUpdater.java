@@ -849,11 +849,15 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
      * Resolves a raion name from P138 or its capital outside the three special regions.
      * Special regions keep their existing Romanian name and are checked for internal î.
      */
-    private String computeRaionName(Entity raionEntity, String regionName) {
+    String computeRaionName(Entity raionEntity, String regionName) {
         if (raionEntity == null) {
             return null;
         }
         String existingName = extractCleanName(raionEntity, "raion");
+        if (isFormerDistrict(raionEntity)) {
+            String romanianName = extractCleanRomanianName(raionEntity, "raion");
+            return romanianName != null ? romanianName : existingName;
+        }
         if (SPECIAL_RO_NAME_REGIONS.contains(regionName)) {
             String romanianName = extractCleanRomanianName(raionEntity, "raion");
             logRaionWithInteriorCircumflex(raionEntity, regionName, romanianName);
