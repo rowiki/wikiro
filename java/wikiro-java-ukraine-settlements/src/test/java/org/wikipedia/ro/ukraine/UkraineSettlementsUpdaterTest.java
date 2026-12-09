@@ -409,6 +409,8 @@ class UkraineSettlementsUpdaterTest {
                 UkraineSettlementsUpdater.pluralizeRaionIntro(1));
         assertEquals("fostelor raioane",
                 UkraineSettlementsUpdater.pluralizeRaionIntro(2));
+        assertEquals("Jașkiv", UkraineSettlementsUpdater.historicalRaionNameFromTitle(
+                "Raionul Jașkiv (pre-2020), Cerkasî"));
     }
 
     private static void addItemClaim(Entity entity, String propertyId, String targetId) {

@@ -7,6 +7,7 @@ import java.util.Map;
 import org.wikibase.Wikibase;
 import org.wikibase.WikibaseException;
 import org.wikibase.data.Entity;
+import org.wikipedia.ro.utils.WikidataCacheManager;
 
 public class WikidataEntitiesCache {
 
@@ -22,7 +23,8 @@ public class WikidataEntitiesCache {
     public Entity get(String id) throws IOException, WikibaseException {
         Entity entity = qIdIndex.get(id);
         if (null == entity) {
-            entity = wikidata.executeWithRelogin(() -> wikidata.getWikibaseItemById(id));
+            entity = WikidataCacheManager.execute(
+                wikidata, () -> wikidata.getWikibaseItemById(id));
             qIdIndex.put(id, entity);
         }
         return entity;
@@ -32,7 +34,8 @@ public class WikidataEntitiesCache {
         String key = String.format("%s:%s", wiki, title);
         String qId = articleIndex.get(key);
         if (null == qId) {
-            Entity ent = wikidata.executeWithRelogin(() -> wikidata.getWikibaseItemBySiteAndTitle(wiki, title));
+            Entity ent = WikidataCacheManager.execute(
+                wikidata, () -> wikidata.getWikibaseItemBySiteAndTitle(wiki, title));
             if (null != ent) {
                 articleIndex.put(key, ent.getId());
                 qIdIndex.put(ent.getId(), ent);

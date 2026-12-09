@@ -1335,7 +1335,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 || !wasEstablishedFrom2020(raionEntity)) {
             return;
         }
-        NewRaionData raion = newRaions.computeIfAbsent(raionEntity.getId(),
+        NewRaionData raion = newRaions.computeIfAbsent(normalizeQid(raionEntity.getId()),
                 ignored -> new NewRaionData(raionEntity, raionName, regionName));
         if (settlementEntity == null) {
             return;
@@ -1360,6 +1360,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     }
 
     private void processNewRaions(String regionName) {
+        collectOldRaionsForNewRaions();
         String startMessage = "REGION " + regionName + ": processing "
                 + newRaions.size() + " new-raion candidates";
         System.out.println(startMessage);
@@ -1374,6 +1375,26 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             }
         }
         newRaionsReport.println("REGION " + regionName + ": new-raion processing finished");
+    }
+
+    private void collectOldRaionsForNewRaions() {
+        for (OldRaionData oldRaion : oldRaions.values()) {
+            for (RaionSuccessor successor : oldRaion.successors.values()) {
+                NewRaionData newRaion = newRaions.get(normalizeQid(successor.entity().getId()));
+                if (newRaion == null) {
+                    continue;
+                }
+                newRaion.oldRaionIds.addAll(oldRaion.historicalEntityIds.stream()
+                        .map(UkraineSettlementsUpdater::normalizeQid)
+                        .collect(java.util.stream.Collectors.toSet()));
+                String oldRaionName = historicalRaionNameFromTitle(oldRaion.title);
+                for (String oldRaionId : oldRaion.historicalEntityIds) {
+                    newRaion.oldRaionsById.put(
+                            normalizeQid(oldRaionId), oldRaionName);
+                }
+                newRaion.oldRaionTitles.add(oldRaion.title);
+            }
+        }
     }
 
     private void processNewRaion(NewRaionData raion)
@@ -1480,12 +1501,43 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
     private String formatOldRaionsForNewArticle(NewRaionData raion)
             throws IOException, WikibaseException {
-        List<RaionReference> oldRaions = new ArrayList<>();
+        List<RaionReference> oldRaions = raion.oldRaionsById.entrySet().stream()
+                .filter(entry -> entry.getValue() != null)
+                .map(entry -> new RaionReference(entry.getKey(), entry.getValue()))
+                .collect(java.util.stream.Collectors.toList());
         for (String id : raion.oldRaionIds) {
-            Entity entity = readWikidata(() -> dwiki.getWikibaseItemById(id));
-            String name = resolveHistoricalRaionName(entity, raion.regionName);
-            if (entity != null && name != null) {
-                oldRaions.add(new RaionReference(entity.getId(), name));
+            String normalizedId = normalizeQid(id);
+            if (raion.oldRaionsById.containsKey(normalizedId)) {
+                continue;
+            }
+            try {
+                Entity entity = readWikidata(
+                        () -> dwiki.getWikibaseItemById(normalizedId));
+                String name = resolveHistoricalRaionName(entity, raion.regionName);
+                if (entity != null && name != null) {
+                    oldRaions.add(new RaionReference(normalizeQid(entity.getId()), name));
+                }
+            } catch (IOException | WikibaseException e) {
+                newRaionsReport.println("WARNING " + raion.entity.getId()
+                        + ": could not resolve former raion " + normalizedId
+                        + ": " + e.getMessage());
+            }
+        }
+        for (String title : raion.oldRaionTitles) {
+            if (oldRaions.stream().noneMatch(reference ->
+                    reference.name().equals(historicalRaionNameFromTitle(title)))) {
+                try {
+                    Entity entity = readWikidata(
+                            () -> dwiki.getWikibaseItemBySiteAndTitle("rowiki", title));
+                    String name = resolveHistoricalRaionName(entity, raion.regionName);
+                    if (entity != null && name != null) {
+                        oldRaions.add(new RaionReference(normalizeQid(entity.getId()), name));
+                    }
+                } catch (IOException | WikibaseException e) {
+                    newRaionsReport.println("WARNING " + raion.entity.getId()
+                            + ": could not resolve former raion page " + title
+                            + ": " + e.getMessage());
+                }
             }
         }
         if (oldRaions.isEmpty()) {
@@ -1497,6 +1549,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                         + "|3=" + reference.name() + "}}")
                 .toList());
         return "teritoriile " + pluralizeRaionIntro(oldRaions.size()) + " " + links;
+    }
+
+    static String historicalRaionNameFromTitle(String title) {
+        String name = title.replaceFirst("(?i)^Raionul\\s+", "");
+        name = name.replaceFirst("\\s+\\(pre-2020\\)", "");
+        return substringBefore(name, ",").trim();
     }
 
     static String pluralizeRaionIntro(int count) {
@@ -2325,6 +2383,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         private final String name;
         private final String regionName;
         private final Set<String> oldRaionIds = new LinkedHashSet<>();
+        private final Set<String> oldRaionTitles = new LinkedHashSet<>();
+        private final Map<String, String> oldRaionsById = new LinkedHashMap<>();
 
         private NewRaionData(Entity entity, String name, String regionName) {
             this.entity = entity;

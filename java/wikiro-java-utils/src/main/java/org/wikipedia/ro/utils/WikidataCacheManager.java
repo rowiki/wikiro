@@ -21,6 +21,13 @@ public class WikidataCacheManager {
         }
         return wikidataCache;
     }
+
+    public static <T> T execute(Wikibase wikidata, Wikibase.WikibaseOperation<T> operation)
+        throws IOException, WikibaseException {
+        return wikidata.hasStoredCredentials()
+            ? wikidata.executeWithRelogin(operation)
+            : operation.execute();
+    }
     
     private static Map<Wikibase, Cache<String, IOException>> redirectCaches = new HashMap<>();
     
@@ -29,7 +36,7 @@ public class WikidataCacheManager {
             redirectCaches.put(wiki, new Cache<>(key -> {
                 try {
                     // Relogin and retry once if the session dropped, instead of failing outright
-                    return wiki.executeWithRelogin(() -> wiki
+                    return execute(wiki, () -> wiki
                         .resolveRedirects(Stream.ofNullable(key).filter(Objects::nonNull).collect(Collectors.toList()))
                         .stream().findFirst().orElse(key));
                 } catch (WikibaseException e) {
