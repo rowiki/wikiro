@@ -46,6 +46,7 @@ import org.wikipedia.ro.parser.WikiTemplateParser;
 import org.wikipedia.ro.translit.IcuTransliterationService;
 import org.wikipedia.ro.utility.AbstractExecutable;
 import org.wikipedia.ro.utils.LinkUtils;
+import org.wikipedia.ro.cache.WikidataEntitiesCache;
 
 import com.github.difflib.DiffUtils;
 import com.github.difflib.UnifiedDiffUtils;
@@ -156,6 +157,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
     IcuTransliterationService transliterationService;
     private Wiki ukWiki;
+    private WikidataEntitiesCache wikidataCache;
     private PrintWriter renamingsReport;
     private PrintWriter adminLinksReport;
     private PrintWriter hromadaMismatchReport;
@@ -179,6 +181,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     protected void init() throws IOException, FailedLoginException {
         wiki = Wiki.newSession("ro.wikipedia.org");
         dwiki = new Wikibase();
+        wikidataCache = new WikidataEntitiesCache(dwiki);
         if (shouldApplyChanges()) {
             wikiCreds = identifyCredentials("rowiki");
             wiki.login(wikiCreds.username, wikiCreds.password);
@@ -312,8 +315,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         Entity raionEntity = null;
 
         try {
-            wdEntity = readWikidata(() ->
-                    dwiki.getWikibaseItemBySiteAndTitle("rowiki", pageName));
+            wdEntity = getWikidataEntityByArticle("rowiki", pageName);
             if (wdEntity != null) {
                 hromadaEntity = findHromada(wdEntity);
                 if (hromadaEntity == null) {
@@ -881,8 +883,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     continue;
                 }
                 try {
-                    Entity namingEntity = readWikidata(
-                            () -> dwiki.getWikibaseItemById(namedAfterItem.getEnt()));
+                    Entity namingEntity = getWikidataEntity(namedAfterItem.getEnt());
                     String name = resolveEntityDisplayName(namingEntity, regionName);
                     if (name != null) {
                         return name;
@@ -1132,8 +1133,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     continue;
                 }
                 try {
-                    Entity namedAfterEntity = readWikidata(
-                            () -> dwiki.getWikibaseItemById(namedAfterItem.getEnt()));
+                    Entity namedAfterEntity = getWikidataEntity(namedAfterItem.getEnt());
                     String resolved = resolveEntityDisplayName(namedAfterEntity, regionName);
                     if (resolved != null) {
                         return resolved;
@@ -1165,8 +1165,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 continue;
             }
             try {
-                Entity capitalEntity = readWikidata(
-                        () -> dwiki.getWikibaseItemById(capitalItem.getEnt()));
+                Entity capitalEntity = getWikidataEntity(capitalItem.getEnt());
                 String resolved = resolveEntityDisplayName(capitalEntity, regionName);
                 if (resolved != null) {
                     return resolved;
@@ -1247,8 +1246,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             return;
         }
 
-        Entity communeEntity = readWikidata(
-                () -> dwiki.getWikibaseItemBySiteAndTitle("rowiki", commune.title));
+        Entity communeEntity = getWikidataEntityByArticle("rowiki", commune.title);
         Long disestablishedYear = findCommuneDisestablishedYear(communeEntity, commune);
         if (communeEntity == null || disestablishedYear == null || commune.hromadas.isEmpty()) {
             String message = "SKIPPED " + commune.title + ": incomplete data in " + regionName
@@ -1511,8 +1509,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 continue;
             }
             try {
-                Entity entity = readWikidata(
-                        () -> dwiki.getWikibaseItemById(normalizedId));
+                Entity entity = getWikidataEntity(normalizedId);
                 String name = resolveHistoricalRaionName(entity, raion.regionName);
                 if (entity != null && name != null) {
                     oldRaions.add(new RaionReference(normalizeQid(entity.getId()), name));
@@ -1527,8 +1524,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             if (oldRaions.stream().noneMatch(reference ->
                     reference.name().equals(historicalRaionNameFromTitle(title)))) {
                 try {
-                    Entity entity = readWikidata(
-                            () -> dwiki.getWikibaseItemBySiteAndTitle("rowiki", title));
+                    Entity entity = getWikidataEntityByArticle("rowiki", title);
                     String name = resolveHistoricalRaionName(entity, raion.regionName);
                     if (entity != null && name != null) {
                         oldRaions.add(new RaionReference(normalizeQid(entity.getId()), name));
@@ -1683,7 +1679,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             }
             for (Claim claim : claims) {
                 if (claim.getValue() instanceof Item item) {
-                    return readWikidata(() -> dwiki.getWikibaseItemById(item.getEnt()));
+                    return getWikidataEntity(item.getEnt());
                 }
             }
             return null;
@@ -1733,8 +1729,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                         || hromada.settlements.containsKey(item.getEnt().getId())) {
                     continue;
                 }
-                Entity settlement = readWikidata(
-                        () -> dwiki.getWikibaseItemById(item.getEnt()));
+                Entity settlement = getWikidataEntity(item.getEnt());
                 if (settlement != null) {
                     String name = resolveEntityDisplayName(settlement, hromada.regionName);
                     if (name != null) {
@@ -2054,13 +2049,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private Entity findHistoricalRaionEntity(OldRaionData oldRaion, String articleTitle)
             throws IOException, WikibaseException {
         for (String id : oldRaion.historicalEntityIds) {
-            Entity entity = readWikidata(() -> dwiki.getWikibaseItemById(id));
+            Entity entity = getWikidataEntity(id);
             if (entity != null && firstQualifierYear(entity.getBestClaims(P576), null) != null) {
                 return entity;
             }
         }
-        return readWikidata(
-                () -> dwiki.getWikibaseItemBySiteAndTitle("rowiki", articleTitle));
+        return getWikidataEntityByArticle("rowiki", articleTitle);
     }
 
     private static String rewriteOldRaionIntro(String pageText, long disestablishedYear,
@@ -2427,8 +2421,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             if (!(claim.getValue() instanceof Item itemValue)) {
                 continue;
             }
-            Entity adminEntity = readWikidata(
-                    () -> dwiki.getWikibaseItemById(itemValue.getEnt()));
+            Entity adminEntity = getWikidataEntity(itemValue.getEnt());
             if (adminEntity == null) {
                 continue;
             }
@@ -2476,8 +2469,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             if (!(claim.getValue() instanceof Item itemValue)) {
                 continue;
             }
-            Entity adminEntity = readWikidata(
-                    () -> dwiki.getWikibaseItemById(itemValue.getEnt()));
+            Entity adminEntity = getWikidataEntity(itemValue.getEnt());
             if (adminEntity == null) {
                 continue;
             }
@@ -2491,8 +2483,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     if (!(parentClaim.getValue() instanceof Item parentItem)) {
                         continue;
                     }
-                    Entity parentEntity = readWikidata(
-                            () -> dwiki.getWikibaseItemById(parentItem.getEnt()));
+                    Entity parentEntity = getWikidataEntity(parentItem.getEnt());
                     if (parentEntity != null && isHromada(parentEntity)) {
                         return parentEntity;
                     }
@@ -2530,8 +2521,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 ? resolvedTitles.get(0)
                 : linkedHromadaUkTitle;
         try {
-            Entity hromadaEntity = readWikidata(
-                    () -> dwiki.getWikibaseItemBySiteAndTitle("ukwiki", hromadaUkTitle));
+            Entity hromadaEntity = getWikidataEntityByArticle("ukwiki", hromadaUkTitle);
             if (hromadaEntity != null) {
                 return hromadaEntity;
             }
@@ -2581,6 +2571,27 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
         loginToWikidata();
         return operation.execute();
+    }
+
+    private Entity getWikidataEntity(Entity reference) throws IOException, WikibaseException {
+        return getWikidataEntity(reference.getId());
+    }
+
+    private Entity getWikidataEntity(String id) throws IOException, WikibaseException {
+        ensureWikidataCache();
+        return readWikidata(() -> wikidataCache.get(normalizeQid(id)));
+    }
+
+    private Entity getWikidataEntityByArticle(String site, String title)
+            throws IOException, WikibaseException {
+        ensureWikidataCache();
+        return readWikidata(() -> wikidataCache.getByArticle(site, title));
+    }
+
+    private void ensureWikidataCache() {
+        if (wikidataCache == null) {
+            wikidataCache = new WikidataEntitiesCache(dwiki);
+        }
     }
 
     private static boolean isAuthenticationRequired(Throwable throwable) {

@@ -302,9 +302,9 @@ class UkraineSettlementsUpdaterTest {
         raion.addLabel("uk", "Звенигородський район");
 
         Wikibase wikidata = mock(Wikibase.class);
-        when(wikidata.getWikibaseItemById(any(Entity.class))).thenAnswer(invocation -> {
-            Entity requested = invocation.getArgument(0);
-            return switch (requested.getId()) {
+        when(wikidata.getWikibaseItemById(any(String.class))).thenAnswer(invocation -> {
+            String requested = invocation.getArgument(0);
+            return switch (requested) {
                 case "Q1026920" -> capital;
                 case "Q999999" -> raion;
                 default -> null;
