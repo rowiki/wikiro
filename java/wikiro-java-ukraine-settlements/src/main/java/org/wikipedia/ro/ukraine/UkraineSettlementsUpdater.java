@@ -157,7 +157,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private static final RuleBasedCollator ROMANIAN_COLLATOR = createRomanianCollator();
 
     IcuTransliterationService transliterationService;
-    Wiki ukWiki;
+    private Wiki ukWiki;
     private WikidataEntitiesCache wikidataCache;
     private PrintWriter renamingsReport;
     private PrintWriter adminLinksReport;
@@ -1886,7 +1886,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 summaryParts.add(formatSettlementGroupSummary(
                         type, label, enumeration, summarized));
                 if (summarized) {
-                    detailParagraphs.add(capitalize(type.plural()) + " comunei sunt:\n"
+                    detailParagraphs.add(capitalize(type.plural()) + " comunității teritoriale sunt:\n"
                             + "{{Coloane-start|num=2}}\n* "
                             + String.join("\n* ", links)
                             + "\n{{Coloane-sfârsit}}");
