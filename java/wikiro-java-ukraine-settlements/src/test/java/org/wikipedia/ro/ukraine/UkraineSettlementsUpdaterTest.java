@@ -19,10 +19,11 @@ import org.wikibase.Wikibase;
 import org.wikibase.data.Claim;
 import org.wikibase.data.Entity;
 import org.wikibase.data.Item;
+import org.wikibase.data.LanguageString;
 import org.wikibase.data.Property;
 import org.wikibase.data.Rank;
+import org.wikibase.data.Sitelink;
 import org.wikibase.data.Time;
-import org.wikibase.data.LanguageString;
 import org.wikipedia.Wiki;
 import org.wikipedia.ro.translit.IcuTransliterationService;
 
@@ -127,6 +128,142 @@ class UkraineSettlementsUpdaterTest {
                 .replace("care nu aparține raionului", "care nu aparținea raionului");
         assertTrue(trailing.contains("Reședința sa era orașul regional"));
         assertTrue(trailing.contains("care nu aparținea raionului"));
+    }
+
+    @Test
+    void extractsUkrainianInfoboxHromadaWithoutLeadingSpace() {
+        String text = "{{Село України\n"
+                + " | назва = Бобриця\n"
+                + " | район = [[Черкаський район]]\n"
+                + " |громада=[[Бобрицька сільська громада]]}}";
+
+        assertEquals("Бобрицька сільська громада",
+                UkraineSettlementsUpdater.extractUkrainianInfoboxHromada(text));
+    }
+
+    @Test
+    void parsesHromadaFromNestedSettlementInfobox() {
+        String text = """
+                {{Селище України|
+                | назва = Верхнячка
+                | населення = {{Formatnum:3447}}
+                |голова=Наконечний Микола Миколайович
+                |зображення=Верхнячка.jpg|громада=[[Христинівська міська громада]]}}
+                """;
+
+        assertEquals("Христинівська міська громада",
+                UkraineSettlementsUpdater.extractUkrainianInfoboxHromada(text));
+    }
+
+    @Test
+    void onlyParsesHromadaTemplatesBeforeArticleLead() {
+        String text = """
+        {{Селище України
+        | назва=Верхнячка
+        | громада=[[Христинівська міська громада]]
+        }}
+        '''Верхнячка'''&nbsp;— селище.
+
+        {{Неінфобокс
+        | громада=[[Неправильна громада]]
+        }}
+        """;
+
+        assertEquals("Христинівська міська громада",
+        UkraineSettlementsUpdater.extractUkrainianInfoboxHromada(text));
+    }
+
+    @Test
+    void parsesInfoboxAfterParameterlessTemplate() {
+        String text = """
+        {{Otheruses}}
+        {{НП України
+        | назва = Чигирин
+        | населення = {{Formatnum:8539}}
+        |громада=[[Чигиринська міська громада]]|етнікон=чигиринець
+        }}
+        '''Чигири́н'''&nbsp;— місто.
+        """;
+
+        assertEquals("Чигиринська міська громада",
+        UkraineSettlementsUpdater.extractUkrainianInfoboxHromada(text));
+    }
+
+    @Test
+    void findsHromadaFromUkrainianArticle() throws Exception {
+        Wiki ukWiki = mock(Wiki.class);
+        Wikibase wikidata = mock(Wikibase.class);
+        TestableUpdater updater = updaterWithUkwiki(ukWiki, wikidata);
+        Entity settlement = settlementWithUkwiki("Бобриця (село)");
+        Entity hromada = new Entity("Q1");
+
+        when(ukWiki.getPageText(List.of("Бобриця (село)"))).thenReturn(List.of("""
+        {{Село України
+        | назва=Бобриця
+        |громада=[[Бобрицька сільська громада]]}}
+        '''Бобриця'''&nbsp;— село.
+        """));
+        when(ukWiki.resolveRedirects(List.of("Бобрицька сільська громада")))
+        .thenReturn(List.of("Бобрицька сільська громада"));
+        when(wikidata.getWikibaseItemBySiteAndTitle(
+        "ukwiki", "Бобрицька сільська громада")).thenReturn(hromada);
+
+        assertEquals(hromada, updater.findHromadaFromUkWiki(settlement));
+    }
+
+    @Test
+    void findsHromadaFromResolvedRedirect() throws Exception {
+        Wiki ukWiki = mock(Wiki.class);
+        Wikibase wikidata = mock(Wikibase.class);
+        TestableUpdater updater = updaterWithUkwiki(ukWiki, wikidata);
+        Entity settlement = settlementWithUkwiki("Поселення");
+        Entity hromada = new Entity("Q2");
+
+        when(ukWiki.getPageText(List.of("Поселення"))).thenReturn(List.of(
+        "{{НП України\n|громада=[[Стара назва]]}}\n"
+        + "'''Поселення'''&nbsp;— село."));
+        when(ukWiki.resolveRedirects(List.of("Стара назва")))
+        .thenReturn(List.of("Нова назва"));
+        when(wikidata.getWikibaseItemBySiteAndTitle(
+        "ukwiki", "Нова назва")).thenReturn(hromada);
+
+        assertEquals(hromada, updater.findHromadaFromUkWiki(settlement));
+    }
+
+    @Test
+    void returnsNullWhenUkrainianArticleHasNoHromadaParameter() throws Exception {
+        Wiki ukWiki = mock(Wiki.class);
+        Wikibase wikidata = mock(Wikibase.class);
+        TestableUpdater updater = updaterWithUkwiki(ukWiki, wikidata);
+        Entity settlement = settlementWithUkwiki("Поселення");
+
+        when(ukWiki.getPageText(List.of("Поселення"))).thenReturn(List.of(
+        "{{НП України\n|назва=Поселення}}\n'''Поселення'''&nbsp;— село."));
+
+        assertEquals(null, updater.findHromadaFromUkWiki(settlement));
+        verifyNoInteractions(wikidata);
+    }
+
+    @Test
+    void returnsNullWithoutUkrainianSitelink() throws Exception {
+        Wiki ukWiki = mock(Wiki.class);
+        TestableUpdater updater = updaterWithUkwiki(ukWiki, mock(Wikibase.class));
+
+        assertEquals(null, updater.findHromadaFromUkWiki(new Entity("Q1")));
+        verifyNoInteractions(ukWiki);
+    }
+
+    private static TestableUpdater updaterWithUkwiki(Wiki ukWiki, Wikibase wikidata) {
+        TestableUpdater updater = new TestableUpdater();
+        updater.setServices(mock(Wiki.class), wikidata);
+        updater.setUkwiki(ukWiki);
+        return updater;
+    }
+
+    private static Entity settlementWithUkwiki(String title) {
+        Entity entity = new Entity("Q10");
+        entity.addSitelink(new Sitelink("ukwiki", title));
+        return entity;
     }
 
     @Test
@@ -274,7 +411,7 @@ class UkraineSettlementsUpdaterTest {
     }
 
     @Test
-    void usesCurrentOfficialUkrainianNameBeforeRaionCapital() {
+    void resolvesCurrentOfficialUkrainianRaionNameAsFallback() {
         Entity raion = new Entity("Q2996148");
         Property officialName = new Property("P1448");
         Claim current = new Claim(officialName,
@@ -314,6 +451,31 @@ class UkraineSettlementsUpdaterTest {
 
         assertEquals("Pereiaslav-Hmelnițki",
                 updater.computeRaionName(raion, "Kiev"));
+    }
+
+    @Test
+    void historicalRaionNameComesFromEntityNotRelatedArticleTitle() {
+        Entity raion = new Entity("Q2996148");
+        Property officialName = new Property("P1448");
+        Claim current = new Claim(officialName,
+                new LanguageString("uk", "Переяслав-Хмельницький район"));
+        current.setId("current-name");
+        current.setRank(Rank.NORMAL);
+        raion.addClaim(officialName, current);
+        Property instanceOf = new Property("P31");
+        Claim formerRaion = new Claim(instanceOf, new Item(new Entity("Q114072597")));
+        formerRaion.setId("former");
+        formerRaion.setRank(Rank.NORMAL);
+        raion.addClaim(instanceOf, formerRaion);
+
+        IcuTransliterationService transliteration = mock(IcuTransliterationService.class);
+        when(transliteration.transliterate("Переяслав-Хмельницький", "uk"))
+                .thenReturn("Pereiaslav-Hmelnițkîi");
+        TestableUpdater updater = new TestableUpdater();
+        updater.setTransliterationService(transliteration);
+
+        assertEquals("Pereiaslav-Hmelnițkîi",
+                updater.resolveHistoricalRaionNameForTest(raion, "Kiev"));
     }
 
     @Test
@@ -473,6 +635,14 @@ class UkraineSettlementsUpdaterTest {
 
         private void setTransliterationService(IcuTransliterationService service) {
             this.transliterationService = service;
+        }
+
+        private void setUkwiki(Wiki ukWiki) {
+            this.ukWiki = ukWiki;
+        }
+
+        private String resolveHistoricalRaionNameForTest(Entity entity, String regionName) {
+            return resolveHistoricalRaionName(entity, regionName);
         }
     }
 }

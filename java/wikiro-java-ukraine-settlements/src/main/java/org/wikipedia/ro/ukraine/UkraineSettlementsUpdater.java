@@ -129,7 +129,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
     /** Pattern to extract the hromada wikilink from the Ukrainian Wikipedia infobox */
     private static final Pattern UK_INFOBOX_HROMADA_PATTERN =
-            Pattern.compile("\\|\\s*громада\\s*=\\s*\\[\\[([^|\\]]+)");
+            Pattern.compile("\\|\\s*громада\\s*=\\s*\\[\\[([^|\\]]+)(?:\\||\\]\\])",
+                    Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
 
     private static final Pattern WIKIDATA_AUTH_FAILURE_PATTERN = Pattern.compile(
             "assert(?:user|bot)failed|not logged in|notloggedin|must be logged in|login required"
@@ -156,7 +157,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private static final RuleBasedCollator ROMANIAN_COLLATOR = createRomanianCollator();
 
     IcuTransliterationService transliterationService;
-    private Wiki ukWiki;
+    Wiki ukWiki;
     private WikidataEntitiesCache wikidataCache;
     private PrintWriter renamingsReport;
     private PrintWriter adminLinksReport;
@@ -864,9 +865,9 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             return existingName;
         }
 
-        String calculatedName = currentOfficialUkrainianRaionName(raionEntity);
+        String calculatedName = findRaionNamingName(raionEntity, regionName);
         if (calculatedName == null) {
-            calculatedName = findRaionNamingName(raionEntity, regionName);
+            calculatedName = currentOfficialUkrainianRaionName(raionEntity);
         }
         if (calculatedName == null) {
             calculatedName = transliterateRaionLabel(raionEntity);
@@ -1458,14 +1459,6 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                         .filter(newRaion.oldRaionIds::contains)
                         .collect(java.util.stream.Collectors.toSet());
                 newRaion.oldRaionIds.addAll(validatedOldRaionIds);
-                String oldRaionName = historicalRaionNameFromTitle(oldRaion.title);
-                for (String oldRaionId : validatedOldRaionIds) {
-                    newRaion.oldRaionsById.put(
-                            normalizeQid(oldRaionId), oldRaionName);
-                }
-                if (!validatedOldRaionIds.isEmpty()) {
-                    newRaion.oldRaionTitles.add(oldRaion.title);
-                }
             }
         }
     }
@@ -1599,22 +1592,6 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                         + ": " + e.getMessage());
             }
         }
-        for (String title : raion.oldRaionTitles) {
-            if (oldRaions.stream().noneMatch(reference ->
-                    reference.name().equals(historicalRaionNameFromTitle(title)))) {
-                try {
-                    Entity entity = getWikidataEntityByArticle("rowiki", title);
-                    String name = resolveHistoricalRaionName(entity, raion.regionName);
-                    if (entity != null && isFormerDistrict(entity) && name != null) {
-                        oldRaions.add(new RaionReference(normalizeQid(entity.getId()), name));
-                    }
-                } catch (IOException | WikibaseException e) {
-                    newRaionsReport.println("WARNING " + raion.entity.getId()
-                            + ": could not resolve former raion page " + title
-                            + ": " + e.getMessage());
-                }
-            }
-        }
         if (oldRaions.isEmpty()) {
             return null;
         }
@@ -1636,13 +1613,17 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         return count == 1 ? "fostului raion" : "fostelor raioane";
     }
 
-    private String resolveHistoricalRaionName(Entity entity, String regionName) {
+    String resolveHistoricalRaionName(Entity entity, String regionName) {
         if (entity == null) {
             return null;
         }
         String romanian = extractCleanRomanianName(entity, "raion");
         if (romanian != null) {
             return romanian;
+        }
+        String officialName = currentOfficialUkrainianRaionName(entity);
+        if (officialName != null) {
+            return officialName;
         }
         String ukrainian = entity.getLabels().get("uk");
         if (ukrainian == null) {
@@ -2456,7 +2437,6 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         private final String name;
         private final String regionName;
         private final Set<String> oldRaionIds = new LinkedHashSet<>();
-        private final Set<String> oldRaionTitles = new LinkedHashSet<>();
         private final Map<String, String> oldRaionsById = new LinkedHashMap<>();
 
         private NewRaionData(Entity entity, String name, String regionName) {
@@ -2577,7 +2557,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
      * Gets the ukwiki page title from the Wikidata sitelinks, fetches the article,
      * parses the "| громада = [[...]]" field, then looks up its Wikidata entity.
      */
-    private Entity findHromadaFromUkWiki(Entity wdEntity) throws IOException {
+    Entity findHromadaFromUkWiki(Entity wdEntity) throws IOException {
         Sitelink ukSitelink = wdEntity.getSitelinks().get("ukwiki");
         if (ukSitelink == null) {
             return null;
@@ -2588,11 +2568,10 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             return null;
         }
         String ukText = ukTexts.get(0);
-        Matcher m = UK_INFOBOX_HROMADA_PATTERN.matcher(ukText);
-        if (!m.find()) {
+        String linkedHromadaUkTitle = extractUkrainianInfoboxHromada(ukText);
+        if (linkedHromadaUkTitle == null) {
             return null;
         }
-        String linkedHromadaUkTitle = m.group(1).trim();
         List<String> resolvedTitles = ukWiki.resolveRedirects(
                 Collections.singletonList(linkedHromadaUkTitle));
         String hromadaUkTitle = resolvedTitles != null && !resolvedTitles.isEmpty()
@@ -2610,6 +2589,43 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     + hromadaUkTitle + "'): " + e.getMessage());
         }
         return null;
+    }
+
+    static String extractUkrainianInfoboxHromada(String text) {
+        int articleLeadStart = articleLeadStart(text);
+        String infoboxPrefix = articleLeadStart >= 0
+                ? text.substring(0, articleLeadStart)
+                : text;
+        int templateStart = infoboxPrefix.indexOf("{{");
+        while (templateStart >= 0) {
+            ParseResult<WikiTemplate> parsed = new WikiTemplateParser()
+                    .parse(infoboxPrefix.substring(templateStart));
+            WikiTemplate template = parsed != null ? parsed.getIdentifiedPart() : null;
+            if (template != null) {
+                List<org.wikipedia.ro.model.WikiPart> hromadaParts =
+                        template.getParam("громада");
+                if (hromadaParts != null && !hromadaParts.isEmpty()) {
+                    String value = hromadaParts.stream()
+                            .map(Object::toString)
+                            .collect(java.util.stream.Collectors.joining());
+                    Matcher linkMatcher = Pattern.compile("\\[\\[([^|\\]]+)(?:\\||\\]\\])")
+                            .matcher(value);
+                    if (linkMatcher.find()) {
+                        return linkMatcher.group(1).trim();
+                    }
+                }
+            }
+            templateStart += 2;
+            templateStart = infoboxPrefix.indexOf("{{", templateStart);
+        }
+        Matcher matcher = UK_INFOBOX_HROMADA_PATTERN.matcher(infoboxPrefix);
+        return matcher.find() ? matcher.group(1).trim() : null;
+    }
+
+    private static int articleLeadStart(String text) {
+        Matcher matcher = Pattern.compile("(?m)^.*?'''[^']+'''\\s*&nbsp;\\s*—")
+                .matcher(text);
+        return matcher.find() ? matcher.start() : -1;
     }
 
     private boolean isHromada(Entity entity) {

@@ -33,14 +33,15 @@ public class WikidataEntitiesCache {
     public Entity getByArticle(String wiki, String title) throws IOException, WikibaseException {
         String key = String.format("%s:%s", wiki, title);
         String qId = articleIndex.get(key);
-        if (null == qId) {
-            Entity ent = WikidataCacheManager.execute(
-                wikidata, () -> wikidata.getWikibaseItemBySiteAndTitle(wiki, title));
-            if (null != ent) {
-                articleIndex.put(key, ent.getId());
-                qIdIndex.put(ent.getId(), ent);
-                return ent;
-            }
+        if (qId != null) {
+            return qIdIndex.get(qId);
+        }
+        Entity ent = WikidataCacheManager.execute(
+            wikidata, () -> wikidata.getWikibaseItemBySiteAndTitle(wiki, title));
+        if (null != ent) {
+            articleIndex.put(key, ent.getId());
+            qIdIndex.put(ent.getId(), ent);
+            return ent;
         }
         return null;
     }
