@@ -16,7 +16,7 @@ import pywikibot
 from pywikibot import pagegenerators
 from pywikibot import config as user
 from pywikibot.data import sparql
-from pywikibot.tools import filter_unique
+from pywikibot.tools.itertools import filter_unique
 
 import sirutalib
 
