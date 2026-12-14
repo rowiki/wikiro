@@ -23,7 +23,9 @@ annual precipitation with 1971-2000, so that period is loaded as well.
 
 The box is appended to the ``Climă``/``Climat`` section when one exists;
 otherwise a ``Climă`` subsection is created at the end of ``Geografie``.  If
-neither section exists, a ``Geografie``/``Geografia`` section at the same
+neither section exists but the page has a section from the ``Etimologie``
+group, a ``Geografie`` section with a ``Climă`` subsection is inserted after
+that section.  Otherwise a ``Geografie``/``Geografia`` section at the same
 level is inserted immediately before the
 ``Demografie``/``Demografia``/``Date demografice`` section.  When the only
 top-level sections are the optional trailing ones (``Note``, ``Vezi și``,
@@ -55,6 +57,7 @@ import math
 import re
 import unicodedata
 from datetime import date
+from pathlib import Path
 from typing import Iterable, NamedTuple
 
 import mwparserfromhell
@@ -99,27 +102,48 @@ ROMANIAN_MONTHS = (
 )
 
 CLIMATE_SECTION_TITLES = {"clima", "climat", "climatul", "date meteo",
-                          "date climatice", "relief si clima", "geografie si clima", "climatul comunei"}
+                          "date climatice", "relief si clima",
+                          "geografie si clima", "climatul comunei",
+                          "asezare si climat"}
 GEOGRAPHY_SECTION_TITLES = {"geografie", "geografia", "date geografice",
                             "descriere geografica", "cadru geografic",
                             "cadru natural", "cadrul natural",
                             "cadrul geografic", "geografia comunei",
                             "caracteristici geografice"}
-DEMOGRAPHY_SECTION_TITLES = {"demografie", "demografia", "date demografice", "populatie", "populatia", "recensamantul din 1930"}
+DEMOGRAPHY_SECTION_TITLES = {"demografie", "demografia", "date demografice",
+                             "populatie", "populatia", "recensamantul din 1930",
+                             "locuitori", "locuitorii"}
 LOCATION_SECTION_TITLES = {
-    "asezare",
-    "asezarea",
-    "asezare geografica",
-    "asezarea geografica",
-    "localizare",
-    "localizare geografica",
-    "amplasare",
-    "amplasare geografica",
-    "amplasare geografica, vecinatati, detalii",
-    "amplasare geografica. suprafata",
-    "amplasament",
-    "pozitie geografica",
+    "asezare", "asezarea", "asezare geografica", "asezarea geografica",
+    "localizare", "localizare geografica", "amplasare", "amplasare geografica",
+    "amplasare geografica, vecinatati, detalii", "amplasare geografica. suprafata",
+    "amplasament", "pozitie geografica",
 }
+
+# Fallback for the headings classified as ``Etimologie`` when the
+# classification mapping is not available.  The full group is loaded from
+# ``siruta_l2/classification_normalized.json`` at runtime.
+ETYMOLOGY_SECTION_TITLES = {
+    "etimologie", "etimologia", "etimiologie",
+    "toponimie", "toponimia", "toponime", "toponimii", "toponomie",
+    "nume", "numele", "numele localitatii", "numele satului",
+    "denumire", "denumirea", "denumiri",
+    "origine", "originea", "originea numelui",
+    "etnonim", "supranume", "onomastica",
+    "consideratii onomastice", "consideratii toponimice",
+}
+
+# Broader match for etymology-style headings that are new or not in the
+# classification mapping yet.
+ETYMOLOGY_SECTION_PATTERN = re.compile(
+    r"^(?:"
+    r"etimolog|etimiolog|toponim|toponom|onomast|etnonim|supranum|"
+    r"denumir|denominat|renumire|provenienta numelui|"
+    r"evolutia denumirii|evolutia toponim|istoricul numelui|"
+    r"repere toponimice|consideratii onomastice|consideratii toponimice|"
+    r"alte nume|alte denumiri|alte toponimii|origine|nume(?:le)?(?:$| )"
+    r")"
+)
 
 # Optional trailing sections. When an article's top-level headings are all in
 # this set, the climate section is inserted before the first of them.
@@ -130,13 +154,35 @@ FINAL_SECTION_TITLES = {
     "note si referinte",
     "vezi si",
     "bibliografie",
+    "bibliografie recomandata",
+    "bibliografie suplimentara",
     "lectura suplimentara",
     "legaturi externe",
     "personalitati",
+    "personalitati nascute aici",
+    "personalitati locale",
+    "personalitati marcante",
+    "imagine",
     "imagini",
     "galerie de imagini",
+    "galerie imagini",
+    "monument disparut",
     "monumente",
     "monumente istorice",
+    "monument istoric",
+    "obiective turistice",
+    "obiective memoriale",
+    "obiectiv memorial",
+    "atractii turistice",
+    # from here on, it gets a bit arbitrary
+    "lacasuri de cult",
+    "transport",
+    "transporturi",
+    "istoric",
+    "istorie",
+    "istoria",
+    "atestare documentara",
+    "economie",
 }
 SECTION_PATTERN = re.compile(
     r"^(={2,6})\s*(.+?)\s*\1\s*$", re.MULTILINE
@@ -366,6 +412,7 @@ def find_weather_boxes_in_section(
 def can_update_weather_section(
     marked: tuple[int, int] | None,
     spans: list[tuple[int, int, mwparserfromhell.nodes.Template]],
+    dryrun: bool = False,
 ) -> tuple[bool, str]:
     """Return whether the weather section may be updated.
 
@@ -374,12 +421,12 @@ def can_update_weather_section(
     """
     if marked is not None:
         if len(spans) > 1:
-            return False, "multiple Weather boxes in the marked section"
+            return dryrun, "multiple Weather boxes in the marked section"
         return True, ""
     if len(spans) > 1:
-        return False, "multiple Weather boxes"
+        return dryrun, "multiple Weather boxes"
     if spans and not weather_box_is_automatic(spans[0][2]):
-        return False, "Weather box is not automatic"
+        return dryrun, "Weather box is not automatic"
     return True, ""
 
 
@@ -391,6 +438,41 @@ def normalize_heading(title: str) -> str:
         if not unicodedata.combining(character)
     )
     return " ".join(text.casefold().split())
+
+
+_ETYMOLOGY_SECTION_TITLES: set[str] | None = None
+
+
+def etymology_section_titles() -> set[str]:
+    """Return the normalized headings classified as ``Etimologie``.
+
+    The classification mapping is used when found near the script; the
+    built-in :data:`ETYMOLOGY_SECTION_TITLES` set is always included.
+    """
+    global _ETYMOLOGY_SECTION_TITLES
+    if _ETYMOLOGY_SECTION_TITLES is not None:
+        return _ETYMOLOGY_SECTION_TITLES
+
+    titles = set(ETYMOLOGY_SECTION_TITLES)
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / "siruta_l2" / "classification_normalized.json"
+        if not candidate.is_file():
+            continue
+        try:
+            document = json.loads(candidate.read_text(encoding="utf-8"))
+            categories = document.get("categories", {})
+        except (OSError, ValueError) as exc:
+            pywikibot.warning(f"Could not read {candidate}: {exc}")
+            break
+        titles.update(
+            normalize_heading(heading)
+            for heading, category in categories.items()
+            if category == "Etimologie"
+        )
+        break
+
+    _ETYMOLOGY_SECTION_TITLES = titles
+    return titles
 
 
 def normalize_place_name(name: str) -> str:
@@ -443,6 +525,19 @@ def find_section(
     return None
 
 
+def find_last_etymology_section(
+    sections: list[Section], titles: set[str]
+) -> Section | None:
+    """Return the last section classified as ``Etimologie``."""
+    for section in reversed(sections):
+        if (
+            section.key in titles
+            or ETYMOLOGY_SECTION_PATTERN.match(section.key)
+        ):
+            return section
+    return None
+
+
 def insert_block(text: str, end: int, block: str) -> str:
     """Insert ``block`` before ``end``, keeping paragraph spacing."""
     prefix = text[:end]
@@ -462,8 +557,10 @@ def find_section_target(sections: list[Section]) -> WeatherTarget | None:
 
     The block is appended to a ``Climă``/``Climat`` section when one exists.
     Otherwise a ``Climă`` subsection is created at the end of ``Geografie``.
-    If neither exists, a ``Geografie``/``Geografia`` section at the same level
-    is inserted immediately before the demography section.  When all
+    If neither exists but the page has a section from the ``Etimologie``
+    group, a ``Geografie`` section with a ``Climă`` subsection is inserted
+    after it.  Otherwise a ``Geografie``/``Geografia`` section at the same
+    level is inserted immediately before the demography section.  When all
     top-level headings are optional trailing sections, the new sections are
     inserted before the first one.  When exactly one top-level location
     section (``Așezare``, ``Localizare``, ``Amplasare``…) exists, a
@@ -486,6 +583,24 @@ def find_section_target(sections: list[Section]) -> WeatherTarget | None:
             section.end,
             f"subsection under '{section.title}'",
             prefix=f"{heading} {climate} {heading}\n\n",
+        )
+
+    section = find_last_etymology_section(
+        sections, etymology_section_titles()
+    )
+    if section is not None:
+        heading = "=" * section.level
+        articulated = section.key.endswith("a")
+        geography = "Geografia" if articulated else "Geografie"
+        climate = "Clima" if articulated else "Climă"
+        return WeatherTarget(
+            section.end,
+            section.end,
+            f"section after '{section.title}'",
+            prefix=(
+                f"{heading} {geography} {heading}\n"
+                f"{heading}= {climate} ={heading}\n\n"
+            ),
         )
 
     section = find_section(sections, DEMOGRAPHY_SECTION_TITLES)
@@ -612,20 +727,22 @@ def parse_year_options(args: list[str]) -> tuple[int, int, list[str]]:
 
     return start_year, end_year, remaining
 
-def parse_force_options(args: list[str]) -> tuple[bool, list[str]]:
-    """Return ``(force, remaining_args)``."""
-    prefix = "-force"
+def parse_bool_options(args: list[str]) -> tuple[bool, bool, list[str]]:
+    """Return ``(force, dryrun, remaining_args)``."""
     force = False
+    dryrun = False
     remaining: list[str] = []
 
     for arg in args:
-        if not arg.startswith(prefix):
+        if arg.startswith("-force"):
+            force = True
+        elif arg.startswith("-dry-run"):
+            dryrun = True
+        else:
             remaining.append(arg)
-            continue
-        force = True
 
 
-    return force, remaining
+    return force, dryrun, remaining
 
 
 def last_complete_year(frontier: pd.Timestamp) -> int:
@@ -1185,6 +1302,7 @@ def process_page(
     start_year: int,
     end_year: int,
     force: bool = False,
+    dryrun: bool = False,
 ) -> None:
     """Add the climate paragraph and weather box to one page."""
     try:
@@ -1208,7 +1326,7 @@ def process_page(
         spans = find_weather_boxes_in_section(text, marked)
     else:
         spans = find_weather_box_spans(text)
-    allowed, reason = can_update_weather_section(marked, spans)
+    allowed, reason = can_update_weather_section(marked, spans, dryrun)
     if not allowed:
         pywikibot.warning(f"Skipping {page.title()}: {reason}")
         return
@@ -1317,6 +1435,9 @@ def process_page(
     pywikibot.output(
         f"{page.title()}: adding climate section to {location}"
     )
+    if dryrun:
+        pywikibot.showDiff(text, new_text)
+        return
     try:
         page.put(new_text, "Adaug secțiunea meteo", minor=False)
     except Exception as exc:
@@ -1325,6 +1446,7 @@ def process_page(
 
 def main(*args: str) -> None:
     """Process command line arguments and run the script."""
+    pywikibot.Site().login()
     local_args = pywikibot.handle_args(args)
     try:
         start_year, end_year, local_args = parse_year_options(local_args)
@@ -1332,7 +1454,7 @@ def main(*args: str) -> None:
         pywikibot.error(f"Invalid year option: {exc}")
         return
     try:
-        force, local_args = parse_force_options(local_args)
+        force, dryrun, local_args = parse_bool_options(local_args)
     except ValueError as exc:
         pywikibot.error(f"Invalid force option: {exc}")
         return
@@ -1355,7 +1477,7 @@ def main(*args: str) -> None:
     session = ClimateSession(start_year, end_year)
     try:
         for page in generator:
-            process_page(page, session, start_year, end_year, force)
+            process_page(page, session, start_year, end_year, force, dryrun)
     except ClimateSessionError as exc:
         pywikibot.error(str(exc))
     finally:
