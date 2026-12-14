@@ -13,6 +13,7 @@ import java.lang.management.MemoryUsage;
 import java.text.ParseException;
 import java.text.RuleBasedCollator;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -105,6 +106,13 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private static final String VILLAGE_QID = "Q21672098";
     private static final String HUMAN_SETTLEMENT_QID = "Q486972";
 
+    /** Instance-of values of the settlements for which missing articles are created */
+    private static final String[] MISSING_SETTLEMENT_TYPE_QIDS = {VILLAGE_QID,
+        URBAN_TYPE_SETTLEMENT_QID, URBAN_SETTLEMENT_QID, RAIONAL_CITY_QID, REGIONAL_CITY_QID};
+
+    private static final Pattern DISAMBIGUATION_TEMPLATE_PATTERN =
+            Pattern.compile("(?iu)\\{\\{\\s*(?:dezambiguizare|dezambig|dez|disambig|dab)\\s*[|}]");
+
     /** Q114072597 = "former district of Ukraine" */
     private static final String FORMER_DISTRICT_QID = "Q114072597";
 
@@ -112,6 +120,13 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
      *  and must be kept as-is, instead of being replaced/renamed using the new raion/hromada. */
     private static final Set<String> SPECIAL_RO_NAME_REGIONS =
             Set.of("Transcarpatia", "Odesa", "Cernăuți");
+
+    /** Old raions and old communes are named after their capital/eponym as named in January 2014. */
+    static final long HISTORICAL_NAME_REFERENCE_YEAR = 2014;
+
+    private static final Pattern LEAD_BOLD_NAME_PATTERN = Pattern.compile("'''([^']+)'''");
+    private static final Pattern OLD_COMMUNE_TITLE_PATTERN =
+            Pattern.compile("^(Comuna\\s+)([^,]+?)(\\s*(?:,.*)?)$");
 
     /** Pattern to extract old commune wikilink from article intro */
     private static final Pattern OLD_COMMUNE_LINK_PATTERN =
@@ -157,7 +172,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private static final RuleBasedCollator ROMANIAN_COLLATOR = createRomanianCollator();
 
     IcuTransliterationService transliterationService;
-    private Wiki ukWiki;
+    Wiki ukWiki;
     private WikidataEntitiesCache wikidataCache;
     private PrintWriter renamingsReport;
     private PrintWriter adminLinksReport;
@@ -169,12 +184,14 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private PrintWriter hromadasReport;
     private PrintWriter newRaionsReport;
     private PrintWriter textChangesReport;
+    private PrintWriter missingSettlementsReport;
     private final Set<String> loggedRaionMismatches = new LinkedHashSet<>();
     private final Set<String> loggedRaionInteriorCircumflex = new LinkedHashSet<>();
     private Map<String, OldCommuneData> oldCommunes = new LinkedHashMap<>();
     private Map<String, OldRaionData> oldRaions = new LinkedHashMap<>();
     private Map<String, NewHromadaData> newHromadas = new LinkedHashMap<>();
     private Map<String, NewRaionData> newRaions = new LinkedHashMap<>();
+    private Map<String, Optional<String>> oldRaionNewNames = new LinkedHashMap<>();
     private boolean wikidataLoggedIn;
     private final MemoryMXBean memoryBean = ManagementFactory.getMemoryMXBean();
 
@@ -220,6 +237,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         hromadasReport = new PrintWriter(new FileWriter("report-hromadas.txt"), true);
         newRaionsReport = new PrintWriter(new FileWriter("report-new-raions.txt"), true);
         textChangesReport = new PrintWriter(new FileWriter("report-text-changes.txt"), true);
+        missingSettlementsReport = new PrintWriter(
+                new FileWriter("report-missing-settlements.txt"), true);
         System.out.println(shouldApplyChanges()
                 ? "Mode: APPLY CHANGES"
                 : "Mode: LOG ONLY (use -D" + APPLY_CHANGES_PROPERTY + "=true to apply edits)");
@@ -246,6 +265,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 oldRaions = new LinkedHashMap<>();
                 newHromadas = new LinkedHashMap<>();
                 newRaions = new LinkedHashMap<>();
+                oldRaionNewNames = new LinkedHashMap<>();
 
                 for (String pattern : SETTLEMENT_CATEGORY_PATTERNS) {
                     String settlementCategory = String.format(pattern, regionName);
@@ -271,6 +291,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 }
                 processOldCommunes(regionName);
                 processOldRaions(regionName);
+                processMissingSettlements(regionName);
                 processNewHromadas(regionName);
                 processNewRaions(regionName);
             }
@@ -288,6 +309,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             hromadasReport.close();
             newRaionsReport.close();
             textChangesReport.close();
+            missingSettlementsReport.close();
         }
     }
 
@@ -389,7 +411,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         String oldCommuneLink = extractMatch(OLD_COMMUNE_LINK_PATTERN, intro);
         String oldRaionLink = extractMatch(OLD_RAION_LINK_PATTERN, intro);
         boolean wasOldResidence = RESIDENCE_PATTERN.matcher(intro).find();
-        registerOldCommune(oldCommuneLink, wdEntity, hromadaEntity, hromadaName, pageName);
+        registerOldCommune(oldCommuneLink, oldRaionLink, wdEntity, hromadaEntity, hromadaName,
+                pageName);
         try {
             registerOldRaion(oldRaionLink, wdEntity, raionEntity, raionName);
             registerNewRaion(raionEntity, raionName, regionName, wdEntity);
@@ -423,6 +446,370 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             applyArticleMove(pageName, proposedSettlementTitle,
                     "Actualizare denumire");
         }
+    }
+
+    static String buildMissingSettlementsQuery(String regionQid) {
+        StringBuilder types = new StringBuilder();
+        for (String typeQid : MISSING_SETTLEMENT_TYPE_QIDS) {
+            types.append(" wd:").append(typeQid);
+        }
+        return "SELECT DISTINCT ?item WHERE {\n"
+                + "  ?item wdt:P131+ wd:" + regionQid + " ; wdt:P31 ?type .\n"
+                + "  VALUES ?type {" + types + " }\n"
+                + "  FILTER NOT EXISTS { ?item wdt:P576 [] }\n"
+                + "  FILTER NOT EXISTS { [] schema:about ?item ;"
+                + " schema:isPartOf <https://ro.wikipedia.org/> }\n"
+                + "}";
+    }
+
+    /**
+     * Creates articles for the region's settlements that have a Wikidata item but no
+     * rowiki sitelink. Items whose possible titles already hold an unlinked article
+     * are only reported, so that existing articles get linked by hand instead of duplicated.
+     */
+    private void processMissingSettlements(String regionName) {
+        missingSettlementsReport.println("REGION " + regionName
+                + ": looking for settlements without a rowiki article");
+        List<String> qids;
+        try {
+            qids = findMissingSettlementQids(regionName);
+        } catch (IOException | WikibaseException e) {
+            missingSettlementsReport.println("ERROR " + regionName + ": " + e.getMessage());
+            System.err.println("Could not query missing settlements of " + regionName + ": " + e);
+            return;
+        }
+        missingSettlementsReport.println("REGION " + regionName + ": " + qids.size()
+                + " settlements without a rowiki article");
+        for (String qid : qids) {
+            try {
+                processMissingSettlement(qid, regionName);
+            } catch (IOException | WikibaseException | RuntimeException e) {
+                missingSettlementsReport.println("ERROR " + qid + ": " + e);
+                System.err.println("Could not process missing settlement " + qid + ": " + e);
+            }
+        }
+        missingSettlementsReport.println("REGION " + regionName
+                + ": missing-settlement processing finished");
+    }
+
+    private List<String> findMissingSettlementQids(String regionName)
+            throws IOException, WikibaseException {
+        String regionTitle = "Regiunea " + regionName;
+        Entity region = getWikidataEntityByArticle("rowiki", regionTitle);
+        if (region == null) {
+            throw new WikibaseException("No Wikidata item for " + regionTitle);
+        }
+        List<Map<String, Object>> rows =
+                dwiki.query(buildMissingSettlementsQuery(normalizeQid(region.getId())));
+        Set<String> qids = new LinkedHashSet<>();
+        for (Map<String, Object> row : rows) {
+            if (row.get("item") instanceof Item item) {
+                qids.add(normalizeQid(item.getEnt().getId()));
+            }
+        }
+        return new ArrayList<>(qids);
+    }
+
+    private void processMissingSettlement(String qid, String regionName)
+            throws IOException, WikibaseException {
+        Entity entity = getWikidataEntity(qid);
+        if (entity == null) {
+            missingSettlementsReport.println("SKIPPED " + qid + ": item not found");
+            return;
+        }
+        if (entity.getSitelinks().get("rowiki") != null) {
+            missingSettlementsReport.println("SKIPPED " + qid + ": already linked to "
+                    + entity.getSitelinks().get("rowiki").getPageName());
+            return;
+        }
+        SettlementType type = classifySettlement(entity);
+        String settlementType = missingSettlementTypePhrase(type);
+        if (settlementType == null) {
+            missingSettlementsReport.println("SKIPPED " + qid + ": unsupported settlement type");
+            return;
+        }
+        String name = trimToNull(resolveSettlementName("", entity,
+                SPECIAL_RO_NAME_REGIONS.contains(regionName)));
+        if (name == null) {
+            name = trimToNull(resolveSettlementName("", entity, false));
+        }
+        Entity hromada = findHromada(entity);
+        if (hromada == null) {
+            hromada = findHromadaFromUkWiki(entity);
+        }
+        Entity raion = findAncestorEntityByLabel(entity, "raion", 3);
+        if (raion == null && hromada != null) {
+            raion = findAncestorEntityByLabel(hromada, "raion", 2);
+        }
+        String hromadaName = computeHromadaLabel(hromada, regionName);
+        String raionName = computeRaionName(raion, regionName);
+        if (name == null || hromada == null || hromadaName == null
+                || raion == null || raionName == null) {
+            missingSettlementsReport.println("SKIPPED " + qid + " (" + entity.getLabels().get("uk")
+                    + "): unresolved name=" + name + " hromada=" + hromadaName
+                    + " raion=" + raionName);
+            return;
+        }
+
+        Entity oldRaion = findHistoricalRaion(entity, raion);
+        String oldRaionTitle = oldRaion != null && oldRaion.getSitelinks().get("rowiki") != null
+                ? oldRaion.getSitelinks().get("rowiki").getPageName() : null;
+        String oldRaionName = resolveHistoricalRaionName(oldRaion, regionName);
+
+        List<String> titlesToCheck = new ArrayList<>(new LinkedHashSet<>(possibleExistingTitles(
+                name, raionName, oldRaionName, oldRaionTitle)));
+        List<String> contextNames = Arrays.asList(raionName, oldRaionName,
+                oldRaionShortName(oldRaionTitle), regionName);
+        for (String prefixName : new LinkedHashSet<>(List.of(name, oldSpellingVariant(name)))) {
+            for (String title : wiki.prefixIndex(prefixName)) {
+                if (isTitleForName(title, prefixName) && mentionsAnyName(title, contextNames)
+                        && !titlesToCheck.contains(title)) {
+                    titlesToCheck.add(title);
+                }
+            }
+        }
+        String existingArticle = findExistingArticleAbout(entity, titlesToCheck);
+        if (existingArticle != null) {
+            missingSettlementsReport.println("SKIPPED " + qid + " (" + name
+                    + "): possibly already covered by the unlinked article [[" + existingArticle + "]]");
+            return;
+        }
+
+        boolean plainNamePreferred = type != SettlementType.VILLAGE;
+        String title = proposeTitle("", name, raionName, hromada, regionName, plainNamePreferred);
+        if (title == null || wiki.exists(Collections.singletonList(title))[0]) {
+            missingSettlementsReport.println("SKIPPED " + qid + " (" + name
+                    + "): no free title, last candidate " + title);
+            return;
+        }
+
+        String intro = composeNewIntro(name, settlementType, hromada.getId(), hromadaName,
+                raion.getId(), raionName, regionName, null, null, false,
+                buildOldNamesParameters(entity));
+        if (oldRaion != null && oldRaionName != null) {
+            intro += " Până în 2020, a făcut parte din "
+                    + (oldRaionTitle != null
+                            ? "[[" + oldRaionTitle + "|raionul " + oldRaionName + "]]"
+                            : "{{Ill-wd|" + oldRaion.getId() + "|3=raionul " + oldRaionName + "}}")
+                    + ".";
+        }
+        List<String> categories = new ArrayList<>();
+        categories.add(String.format(regionCategoryPattern(type), regionName));
+        String oldRaionCategory = findOldRaionCategory(type, oldRaionTitle);
+        if (oldRaionCategory != null) {
+            categories.add(oldRaionCategory);
+        }
+        String articleText = composeMissingSettlementArticle(intro, categories);
+
+        missingSettlementsReport.println("-------- " + title + " [" + entity.getId() + "] -------");
+        missingSettlementsReport.println(articleText);
+        missingSettlementsReport.println();
+        if (oldRaionCategory == null) {
+            missingSettlementsReport.println("WARNING " + title + ": no old-raion category found"
+                    + (oldRaionTitle != null ? " for " + oldRaionTitle : ""));
+        }
+
+        if (!shouldApplyChanges()) {
+            missingSettlementsReport.println("PROPOSED " + title);
+        } else {
+            applyArticleChange(title, articleText,
+                    "Creare articol despre " + type.singular() + " " + name);
+            missingSettlementsReport.println("CREATED " + title);
+            try {
+                if (!wikidataLoggedIn) {
+                    loginToWikidata();
+                }
+                dwiki.setSitelink(entity.getId(), "rowiki", title);
+                wikidataCache.invalidate(entity.getId());
+                missingSettlementsReport.println("LINKED " + entity.getId() + " -> " + title);
+            } catch (IOException | WikibaseException e) {
+                missingSettlementsReport.println("SITELINK FAILED " + entity.getId()
+                        + " -> " + title + ": " + e.getMessage());
+            }
+        }
+        registerNewHromada(hromada, raion, raionName, entity, name, regionName);
+    }
+
+    private static String missingSettlementTypePhrase(SettlementType type) {
+        return switch (type) {
+            case REGIONAL_CITY, RAIONAL_CITY -> "un oraș";
+            case URBAN_SETTLEMENT -> "o așezare de tip urban";
+            case VILLAGE -> "un sat";
+            default -> null;
+        };
+    }
+
+    private static String regionCategoryPattern(SettlementType type) {
+        return switch (type) {
+            case REGIONAL_CITY -> SETTLEMENT_CATEGORY_PATTERNS[3];
+            case RAIONAL_CITY -> SETTLEMENT_CATEGORY_PATTERNS[2];
+            case URBAN_SETTLEMENT -> SETTLEMENT_CATEGORY_PATTERNS[1];
+            default -> SETTLEMENT_CATEGORY_PATTERNS[0];
+        };
+    }
+
+    static String composeMissingSettlementArticle(String intro, List<String> categories) {
+        StringBuilder text = new StringBuilder("{{Infocaseta Așezare}}\n")
+                .append(intro).append("\n\n")
+                .append(INTRODUCERE_ASEZARE_TEMPLATE).append("\n\n")
+                .append("== Note ==\n<references />\n");
+        if (!categories.isEmpty()) {
+            text.append('\n');
+            for (String category : categories) {
+                text.append("[[").append(category).append("]]\n");
+            }
+        }
+        return text.toString().stripTrailing();
+    }
+
+    /** The pre-2025 spelling, with î instead of â inside words. */
+    static String oldSpellingVariant(String name) {
+        return name == null ? null : name.replace('â', 'î').replace('Â', 'Î');
+    }
+
+    /** "Raionul Horodîșce, Cerkasî" or "Raionul Horodîșce (pre-2020), Cerkasî" to "Horodîșce" */
+    static String oldRaionShortName(String oldRaionTitle) {
+        if (oldRaionTitle == null) {
+            return null;
+        }
+        return trimToNull(substringBefore(oldRaionTitle, ",")
+                .replaceFirst("(?iu)^Raionul\\s+", "")
+                .replace("(pre-2020)", ""));
+    }
+
+    /** True for "Name", "Name, ..." and "Name (...)" */
+    static boolean isTitleForName(String title, String name) {
+        return title.equals(name) || title.startsWith(name + ",") || title.startsWith(name + " (");
+    }
+
+    /** True if the title mentions any of the names, in either spelling. */
+    static boolean mentionsAnyName(String title, List<String> names) {
+        String normalizedTitle = oldSpellingVariant(title);
+        for (String name : names) {
+            if (name != null && normalizedTitle.contains(oldSpellingVariant(name))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static List<String> possibleExistingTitles(String name, String raionName,
+            String oldRaionName, String oldRaionTitle) {
+        Set<String> titles = new LinkedHashSet<>();
+        List<String> raionNames = new ArrayList<>();
+        raionNames.add(raionName);
+        raionNames.add(oldRaionName);
+        raionNames.add(oldRaionShortName(oldRaionTitle));
+        for (String settlementName : List.of(name, oldSpellingVariant(name))) {
+            titles.add(settlementName);
+            for (String raion : raionNames) {
+                if (raion != null) {
+                    titles.add(settlementName + ", " + raion);
+                    titles.add(settlementName + ", " + oldSpellingVariant(raion));
+                }
+            }
+        }
+        return new ArrayList<>(titles);
+    }
+
+    /**
+     * Returns the first existing page among {@code titles} that is either linked to
+     * {@code entity} or not linked to any Wikidata item (and is not a disambiguation page).
+     */
+    private String findExistingArticleAbout(Entity entity, List<String> titles)
+            throws IOException {
+        boolean[] exists = wiki.exists(titles);
+        for (int index = 0; index < titles.size(); index++) {
+            if (!exists[index]) {
+                continue;
+            }
+            String resolved = resolveRedirect(titles.get(index));
+            Entity linked;
+            try {
+                linked = getWikidataEntityByArticle("rowiki", resolved);
+            } catch (WikibaseException e) {
+                linked = null;
+            }
+            if (linked != null) {
+                if (normalizeQid(linked.getId()).equals(normalizeQid(entity.getId()))) {
+                    return resolved;
+                }
+                continue;
+            }
+            List<String> texts = wiki.getPageText(Collections.singletonList(resolved));
+            String text = defaultString(texts != null && !texts.isEmpty() ? texts.get(0) : null);
+            if (!DISAMBIGUATION_TEMPLATE_PATTERN.matcher(text).find()) {
+                return resolved;
+            }
+        }
+        return null;
+    }
+
+    private Entity findHistoricalRaion(Entity settlement, Entity newRaion)
+            throws IOException, WikibaseException {
+        Set<Claim> claims = settlement.getClaims(P131);
+        if (claims == null) {
+            return null;
+        }
+        for (Claim claim : claims) {
+            if (!(claim.getValue() instanceof Item parent)
+                    || normalizeQid(parent.getEnt().getId()).equals(normalizeQid(newRaion.getId()))) {
+                continue;
+            }
+            Entity parentEntity = getWikidataEntity(parent.getEnt());
+            if (isPre2020Raion(parentEntity)) {
+                return parentEntity;
+            }
+            Entity oldRaion = findFormerRaion(parentEntity, 2);
+            if (oldRaion != null) {
+                return oldRaion;
+            }
+        }
+        return null;
+    }
+
+    /** Former district, or a raion item that was dissolved or created before the 2020 reform */
+    private static boolean isPre2020Raion(Entity entity) {
+        if (entity == null) {
+            return false;
+        }
+        if (isFormerDistrict(entity)) {
+            return true;
+        }
+        Set<Claim> instanceOf = entity.getBestClaims(P31);
+        boolean isRaion = instanceOf != null && instanceOf.stream()
+                .anyMatch(claim -> claim.getValue() instanceof Item item
+                        && RAION_QID.equals(normalizeQid(item.getEnt().getId())));
+        if (!isRaion) {
+            return false;
+        }
+        Set<Claim> dissolved = entity.getBestClaims(P576);
+        return (dissolved != null && !dissolved.isEmpty()) || !wasEstablishedFrom2020(entity);
+    }
+
+    private String findOldRaionCategory(SettlementType type, String oldRaionTitle)
+            throws IOException {
+        String shortName = oldRaionShortName(oldRaionTitle);
+        if (shortName == null) {
+            return null;
+        }
+        String regionSuffix = oldRaionTitle.contains(",")
+                ? oldRaionTitle.substring(oldRaionTitle.indexOf(',')) : "";
+        String prefix = switch (type) {
+            case VILLAGE -> "Categorie:Sate din raionul ";
+            case URBAN_SETTLEMENT -> "Categorie:Așezări de tip urban din raionul ";
+            default -> "Categorie:Orașe din raionul ";
+        };
+        List<String> candidates = new ArrayList<>(new LinkedHashSet<>(List.of(
+                prefix + shortName + regionSuffix,
+                prefix + oldSpellingVariant(shortName) + regionSuffix)));
+        boolean[] exists = wiki.exists(candidates);
+        for (int index = 0; index < candidates.size(); index++) {
+            if (exists[index]) {
+                return candidates.get(index);
+            }
+        }
+        return null;
     }
 
     /**
@@ -1236,14 +1623,17 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         return m.find() ? m.group(1) : null;
     }
 
-    private void registerOldCommune(String communeLink, Entity villageEntity, Entity hromadaEntity,
-            String hromadaName, String villagePageName) {
+    private void registerOldCommune(String communeLink, String oldRaionLink, Entity villageEntity,
+            Entity hromadaEntity, String hromadaName, String villagePageName) {
         String communeTitle = wikilinkTarget(communeLink);
         if (communeTitle == null || villageEntity == null) {
             return;
         }
         OldCommuneData commune = oldCommunes.computeIfAbsent(communeTitle, OldCommuneData::new);
         commune.villages.put(villagePageName, villageEntity);
+        if (commune.oldRaionTitle == null) {
+            commune.oldRaionTitle = wikilinkTarget(oldRaionLink);
+        }
         if (hromadaEntity != null && hromadaName != null) {
             commune.hromadas.put(hromadaEntity.getId(), new HromadaData(hromadaEntity, hromadaName));
         }
@@ -1273,51 +1663,69 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
     private void processOldCommune(OldCommuneData commune, String regionName)
             throws IOException, WikibaseException {
-        List<String> texts = wiki.getPageText(Collections.singletonList(commune.title));
+        String title = resolveRedirect(commune.title);
+        if (oldCommuneNameFromTitle(title) == null) {
+            oldCommunesReport.println("SKIPPED " + commune.title + ": redirects to " + title);
+            return;
+        }
+        List<String> texts = wiki.getPageText(Collections.singletonList(title));
         String pageText = defaultString(texts != null && !texts.isEmpty() ? texts.get(0) : null);
         if (pageText.isEmpty()) {
-            oldCommunesReport.println("SKIPPED " + commune.title + ": article has no text");
+            oldCommunesReport.println("SKIPPED " + title + ": article has no text");
             return;
         }
 
-        Entity communeEntity = getWikidataEntityByArticle("rowiki", commune.title);
+        Entity communeEntity = getWikidataEntityByArticle("rowiki", title);
         Long disestablishedYear = findCommuneDisestablishedYear(communeEntity, commune);
+        String oldName = oldCommuneNameFromTitle(title);
+        String newName = acceptedHistoricalName(oldName,
+                computeHistoricalUnitName(communeEntity, regionName), title,
+                oldCommunesReport);
+        String intro = extractIntro(pageText);
+        String newIntro = null;
         if (communeEntity == null || disestablishedYear == null || commune.hromadas.isEmpty()) {
-            String message = "SKIPPED " + commune.title + ": incomplete data in " + regionName
+            String message = "SKIPPED " + title + ": incomplete data in " + regionName
                     + " (item=" + (communeEntity != null)
                     + ", year=" + (disestablishedYear != null)
                     + ", hromadas=" + commune.hromadas.size() + ")";
             System.err.println(message);
             oldCommunesReport.println(message);
-            return;
+        } else {
+            newIntro = rewriteOldCommuneIntro(pageText, disestablishedYear, commune);
+            if (newIntro == null) {
+                oldCommunesReport.println("SKIPPED " + title + ": intro format not recognized");
+            }
+        }
+        newIntro = replaceLeadBoldName(newIntro != null ? newIntro : intro,
+                newName != null ? newName : oldName);
+        if (newIntro.equals(intro)) {
+            oldCommunesReport.println("UNCHANGED " + title);
+        } else {
+            String rest = extractRest(pageText);
+            String newArticleText = newIntro + (rest.isEmpty() ? "" : "\n" + rest);
+            applyArticleChange(
+                    title,
+                    newArticleText,
+                    "Actualizare comună desființată și repartizarea localităților");
+
+            System.out.println("=== " + title + " (old commune) ===");
+            System.out.println(newArticleText);
+            System.out.println();
+
+            textChangesReport.println("-------- " + title + " [old commune] -------");
+            textChangesReport.println(unifiedDiff(title, pageText, newArticleText));
+            textChangesReport.println();
+            oldCommunesReport.println("-------- " + title + " -------");
+            oldCommunesReport.println(unifiedDiff(title, pageText, newArticleText));
+            oldCommunesReport.println();
         }
 
-        String newIntro = rewriteOldCommuneIntro(pageText, disestablishedYear, commune);
-        if (newIntro == null) {
-            oldCommunesReport.println("SKIPPED " + commune.title + ": intro format not recognized");
-            return;
-        }
-        if (newIntro.equals(extractIntro(pageText))) {
-            oldCommunesReport.println("UNCHANGED " + commune.title);
-            return;
-        }
-        String rest = extractRest(pageText);
-        String newArticleText = newIntro + (rest.isEmpty() ? "" : "\n" + rest);
-        applyArticleChange(
-                commune.title,
-                newArticleText,
-                "Actualizare comună desființată și repartizarea localităților");
-
-        System.out.println("=== " + commune.title + " (old commune) ===");
-        System.out.println(newArticleText);
-        System.out.println();
-
-        textChangesReport.println("-------- " + commune.title + " [old commune] -------");
-        textChangesReport.println(unifiedDiff(commune.title, pageText, newArticleText));
-        textChangesReport.println();
-        oldCommunesReport.println("-------- " + commune.title + " -------");
-        oldCommunesReport.println(unifiedDiff(commune.title, pageText, newArticleText));
-        oldCommunesReport.println();
+        String oldRaionName = commune.oldRaionTitle != null
+                ? historicalRaionNameFromTitle(commune.oldRaionTitle) : null;
+        String newRaionName = resolveOldRaionNewName(commune.oldRaionTitle, regionName);
+        moveHistoricalArticle(title,
+                renameOldCommuneTitle(title, newName, oldRaionName, newRaionName),
+                oldCommunesReport);
     }
 
     private void registerOldRaion(String oldRaionLink, Entity settlementEntity,
@@ -1618,6 +2026,10 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             return null;
         }
         String romanian = extractCleanRomanianName(entity, "raion");
+        String computed = computeHistoricalUnitName(entity, regionName);
+        if (computed != null && (romanian == null || haveSameNameStem(romanian, computed))) {
+            return computed;
+        }
         if (romanian != null) {
             return romanian;
         }
@@ -1637,6 +2049,221 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     }
 
     private record RaionReference(String qid, String name) {}
+
+    /**
+     * Name of a pre-2020 unit (old raion or old commune), following the new-raion rules: taken
+     * from its P138 eponym, else its P36 capital, as that entity was named in
+     * {@link #HISTORICAL_NAME_REFERENCE_YEAR}, transliterated. Returns null in
+     * {@link #SPECIAL_RO_NAME_REGIONS}, where existing Romanian names are kept.
+     */
+    String computeHistoricalUnitName(Entity unit, String regionName) {
+        if (unit == null || SPECIAL_RO_NAME_REGIONS.contains(regionName)) {
+            return null;
+        }
+        for (Property property : List.of(P138, P36)) {
+            Set<Claim> claims = unit.getBestClaims(property);
+            if (claims == null) {
+                continue;
+            }
+            for (Claim claim : claims) {
+                if (!(claim.getValue() instanceof Item namingItem)) {
+                    continue;
+                }
+                try {
+                    String name = nameAtReferenceYear(getWikidataEntity(namingItem.getEnt()), regionName);
+                    if (name != null) {
+                        return name;
+                    }
+                } catch (IOException | WikibaseException e) {
+                    System.err.println("  Could not fetch " + property.getId() + " value for "
+                            + unit.getId() + ": " + e.getMessage());
+                }
+            }
+        }
+        return null;
+    }
+
+    private String nameAtReferenceYear(Entity entity, String regionName) {
+        if (entity == null) {
+            return null;
+        }
+        String officialName = ukrainianOfficialNameAt(entity, HISTORICAL_NAME_REFERENCE_YEAR);
+        if (officialName != null) {
+            return trimToNull(transliterationService.transliterate(
+                    substringBefore(officialName, ",").trim(), "uk"));
+        }
+        return resolveEntityDisplayName(entity, regionName);
+    }
+
+    /**
+     * Ukrainian P1448 value of a non-deprecated statement whose P580 and P582 qualifiers
+     * enclose the given year; preferred-rank statements win over normal-rank ones.
+     */
+    static String ukrainianOfficialNameAt(Entity entity, long year) {
+        Set<Claim> claims = entity.getClaims(P1448);
+        if (claims == null) {
+            return null;
+        }
+        return claims.stream()
+                .filter(claim -> claim.getRank() != Rank.DEPRECATED)
+                .filter(claim -> claim.getValue() instanceof LanguageString name
+                        && "uk".equals(name.getLanguage()))
+                .filter(claim -> isValidInYear(claim, year))
+                .sorted(Comparator.comparing((Claim claim) -> claim.getRank() == Rank.PREFERRED)
+                        .reversed())
+                .map(claim -> ((LanguageString) claim.getValue()).getText())
+                .findFirst()
+                .orElse(null);
+    }
+
+    /** The end date (P582) is required; a missing start date (P580) counts as open-ended. */
+    private static boolean isValidInYear(Claim claim, long year) {
+        List<Long> starts = qualifierYears(claim, P580).toList();
+        boolean started = starts.isEmpty() || starts.stream().anyMatch(start -> start <= year);
+        return started && qualifierYears(claim, P582).anyMatch(end -> end >= year);
+    }
+
+    private static java.util.stream.Stream<Long> qualifierYears(Claim claim, Property qualifier) {
+        Map<Property, Set<Snak>> qualifiers = claim.getQualifiers();
+        Set<Snak> snaks = qualifiers == null ? null : qualifiers.get(qualifier);
+        return snaks == null ? java.util.stream.Stream.empty() : snaks.stream()
+                .map(Snak::getData)
+                .filter(Time.class::isInstance)
+                .map(data -> ((Time) data).getYear());
+    }
+
+    /**
+     * True if both names start with the same three letters, ignoring diacritics and treating
+     * î and â alike, so that transliteration-rule changes are not reported as different names.
+     */
+    static boolean haveSameNameStem(String first, String second) {
+        String firstStem = nameStem(first);
+        String secondStem = nameStem(second);
+        int length = Math.min(3, Math.min(firstStem.length(), secondStem.length()));
+        return length > 0 && firstStem.substring(0, length).equals(secondStem.substring(0, length));
+    }
+
+    private static String nameStem(String name) {
+        String lower = name.toLowerCase(java.util.Locale.ROOT).replace('â', 'î');
+        return java.text.Normalizer.normalize(lower, java.text.Normalizer.Form.NFD)
+                .replaceAll("\\p{M}", "");
+    }
+
+    /**
+     * Returns the computed name if it can replace the current one, or null if it is missing or
+     * suspiciously different (logged to the given report).
+     */
+    private static String acceptedHistoricalName(String currentName, String computedName,
+            String title, PrintWriter report) {
+        if (computedName == null || currentName == null) {
+            return null;
+        }
+        if (!haveSameNameStem(currentName, computedName)) {
+            report.println("NAME MISMATCH " + title + ": current=\"" + currentName
+                    + "\" vs computed=\"" + computedName + "\"; not renamed");
+            return null;
+        }
+        return computedName;
+    }
+
+    static String renameOldRaionTitle(String title, String newName) {
+        String oldName = historicalRaionNameFromTitle(title);
+        Matcher matcher = Pattern.compile("^(Raionul\\s+)" + Pattern.quote(oldName),
+                Pattern.CASE_INSENSITIVE).matcher(title);
+        if (!matcher.find()) {
+            return null;
+        }
+        return matcher.group(1) + newName + title.substring(matcher.end());
+    }
+
+    static String oldCommuneNameFromTitle(String title) {
+        Matcher matcher = OLD_COMMUNE_TITLE_PATTERN.matcher(title);
+        return matcher.matches() ? matcher.group(2).trim() : null;
+    }
+
+    /**
+     * Rebuilds an old commune title ("Comuna X, Raion" or "Comuna X, raionul Raion, regiunea R")
+     * with the new commune name and/or the new name of its old raion, when provided.
+     */
+    static String renameOldCommuneTitle(String title, String newName,
+            String oldRaionName, String newRaionName) {
+        Matcher matcher = OLD_COMMUNE_TITLE_PATTERN.matcher(title);
+        if (!matcher.matches()) {
+            return null;
+        }
+        String rest = matcher.group(3);
+        if (oldRaionName != null && newRaionName != null) {
+            rest = rest.replaceAll("(?<=, |raionul )" + Pattern.quote(oldRaionName) + "(?=,|$)",
+                    Matcher.quoteReplacement(newRaionName));
+        }
+        return matcher.group(1) + (newName != null ? newName : matcher.group(2).trim()) + rest;
+    }
+
+    /**
+     * Replaces the first bold name of the intro with {@code newName} when it is a different
+     * spelling of it. The bold name is read from the text, not from the title, because the
+     * title may already have been renamed.
+     */
+    static String replaceLeadBoldName(String intro, String newName) {
+        if (intro == null || newName == null) {
+            return intro;
+        }
+        Matcher matcher = LEAD_BOLD_NAME_PATTERN.matcher(intro);
+        if (!matcher.find()) {
+            return intro;
+        }
+        String boldName = matcher.group(1).trim();
+        if (boldName.equals(newName) || !haveSameNameStem(boldName, newName)) {
+            return intro;
+        }
+        return intro.substring(0, matcher.start(1)) + newName + intro.substring(matcher.end(1));
+    }
+
+    /**
+     * Logs a rename of an old raion/commune to the renamings report and performs it when
+     * changes are applied, unless the destination is taken by another article.
+     */
+    private void moveHistoricalArticle(String source, String destination, PrintWriter report)
+            throws IOException {
+        if (destination == null || destination.equals(source)) {
+            return;
+        }
+        if (!isFreeTitle(destination, source)) {
+            renamingsReport.println(source + " --> " + destination + " EXISTS");
+            report.println("NOT MOVED " + source + " -> " + destination + ": destination exists");
+            return;
+        }
+        renamingsReport.println(source + " --> " + destination);
+        report.println((shouldApplyChanges() ? "MOVED " : "PROPOSED MOVE ")
+                + source + " -> " + destination);
+        applyArticleMove(source, destination,
+                "Actualizare denumire conform regulilor de transliterare");
+    }
+
+    /**
+     * Name (per {@link #computeHistoricalUnitName}) of the old raion linked as {@code linkedTitle},
+     * or null if it cannot be determined. Cached per region.
+     */
+    private String resolveOldRaionNewName(String linkedTitle, String regionName)
+            throws IOException, WikibaseException {
+        if (linkedTitle == null) {
+            return null;
+        }
+        Optional<String> cached = oldRaionNewNames.get(linkedTitle);
+        if (cached != null) {
+            return cached.orElse(null);
+        }
+        String articleTitle = findHistoricalRaionArticle(linkedTitle);
+        String lookupTitle = articleTitle != null ? articleTitle : linkedTitle;
+        OldRaionData oldRaion = oldRaions.get(linkedTitle);
+        Entity entity = oldRaion != null
+                ? findHistoricalRaionEntity(oldRaion, lookupTitle)
+                : getWikidataEntityByArticle("rowiki", lookupTitle);
+        String newName = acceptedHistoricalName(historicalRaionNameFromTitle(lookupTitle),
+                computeHistoricalUnitName(entity, regionName), lookupTitle, oldRaionsReport);
+        oldRaionNewNames.put(linkedTitle, Optional.ofNullable(newName));
+        return newName;
+    }
 
     static String historicalRaionTitle(String title) {
         int separator = title.indexOf(", ");
@@ -2032,33 +2659,60 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             disestablishedYear = 2020L;
             oldRaionsReport.println("DEFAULTED " + articleTitle + ": P576 missing, using 2020");
         }
+        String newName = resolveOldRaionNewName(oldRaion.title, regionName);
 
+        String intro = extractIntro(pageText);
         String newIntro = rewriteOldRaionIntro(pageText, disestablishedYear, oldRaion);
         if (newIntro == null) {
             oldRaionsReport.println("SKIPPED " + articleTitle + ": intro format not recognized");
-            return;
         }
-        if (newIntro.equals(extractIntro(pageText))) {
+        newIntro = replaceLeadBoldName(newIntro != null ? newIntro : intro,
+                newName != null ? newName : historicalRaionNameFromTitle(articleTitle));
+        if (newIntro.equals(intro)) {
             oldRaionsReport.println("UNCHANGED " + articleTitle);
-            return;
+        } else {
+            String rest = extractRest(pageText);
+            String newArticleText = newIntro + (rest.isEmpty() ? "" : "\n" + rest);
+            applyArticleChange(
+                    articleTitle,
+                    newArticleText,
+                    "Actualizare raion desființat și raioanele succesoare");
+
+            System.out.println("=== " + articleTitle + " (old raion) ===");
+            System.out.println(newArticleText);
+            System.out.println();
+
+            oldRaionsReport.println("-------- " + articleTitle + " -------");
+            oldRaionsReport.println(unifiedDiff(articleTitle, pageText, newArticleText));
+            oldRaionsReport.println();
+            textChangesReport.println("-------- " + articleTitle + " [old raion] -------");
+            textChangesReport.println(unifiedDiff(articleTitle, pageText, newArticleText));
+            textChangesReport.println();
         }
-        String rest = extractRest(pageText);
-        String newArticleText = newIntro + (rest.isEmpty() ? "" : "\n" + rest);
-        applyArticleChange(
-                articleTitle,
-                newArticleText,
-                "Actualizare raion desființat și raioanele succesoare");
+        if (newName != null && !newName.equals(historicalRaionNameFromTitle(articleTitle))) {
+            moveHistoricalArticle(articleTitle,
+                    oldRaionDestinationTitle(articleTitle, newName, oldRaion), oldRaionsReport);
+        }
+    }
 
-        System.out.println("=== " + articleTitle + " (old raion) ===");
-        System.out.println(newArticleText);
-        System.out.println();
-
-        oldRaionsReport.println("-------- " + articleTitle + " -------");
-        oldRaionsReport.println(unifiedDiff(articleTitle, pageText, newArticleText));
-        oldRaionsReport.println();
-        textChangesReport.println("-------- " + articleTitle + " [old raion] -------");
-        textChangesReport.println(unifiedDiff(articleTitle, pageText, newArticleText));
-        textChangesReport.println();
+    /**
+     * Title of the renamed old raion; it gets the "(pre-2020)" disambiguator when its new name
+     * is also the name of a new raion, or when the plain title is taken by another article.
+     */
+    private String oldRaionDestinationTitle(String articleTitle, String newName,
+            OldRaionData oldRaion) throws IOException {
+        String destination = renameOldRaionTitle(articleTitle, newName);
+        if (destination == null || destination.contains("(pre-2020)")) {
+            return destination;
+        }
+        boolean sharedWithNewRaion = java.util.stream.Stream.concat(
+                        oldRaion.successors.values().stream().map(RaionSuccessor::name),
+                        newRaions.values().stream().map(raion -> raion.name))
+                .anyMatch(newName::equals);
+        if (sharedWithNewRaion || !isFreeTitle(destination, articleTitle)) {
+            return historicalRaionTitle(destination);
+        }
+        return destination;
     }
 
     private void applyArticleChange(String title, String text, String summary) throws IOException {
@@ -2101,9 +2755,25 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             if (!exists[index]) {
                 continue;
             }
-            return candidates.get(index);
+            String candidate = candidates.get(index);
+            String resolved = resolveRedirect(candidate);
+            if (resolved.equals(candidate)) {
+                return candidate;
+            }
+            // Follow redirects left by earlier renames, but never onto a non-historical raion.
+            Entity target = getWikidataEntityByArticle("rowiki", resolved);
+            if (target != null && (isFormerDistrict(target)
+                    || firstQualifierYear(target.getBestClaims(P576), null) != null)) {
+                return resolved;
+            }
         }
         return null;
+    }
+
+    private String resolveRedirect(String title) throws IOException {
+        List<String> resolved = wiki.resolveRedirects(Collections.singletonList(title));
+        return resolved != null && !resolved.isEmpty() && resolved.get(0) != null
+                ? resolved.get(0) : title;
     }
 
     private Entity findHistoricalRaionEntity(OldRaionData oldRaion, String articleTitle)
@@ -2405,6 +3075,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
     private static final class OldCommuneData {
         private final String title;
+        private String oldRaionTitle;
         private final Map<String, Entity> villages = new LinkedHashMap<>();
         private final Map<String, HromadaData> hromadas = new LinkedHashMap<>();
 
@@ -2557,17 +3228,40 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
      * Gets the ukwiki page title from the Wikidata sitelinks, fetches the article,
      * parses the "| громада = [[...]]" field, then looks up its Wikidata entity.
      */
+    /**
+     * The page is known to exist through its sitelink, so a missing text means the API
+     * throttled us ("You are making too many requests"); wait and retry a few times.
+     */
+    private String fetchSitelinkedUkWikiText(String ukTitle) throws IOException {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            if (attempt > 0) {
+                System.err.println("  ukwiki returned no text for '" + ukTitle
+                        + "', retrying in " + (30 * attempt) + " s");
+                try {
+                    Thread.sleep(30_000L * attempt);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
+            }
+            List<String> ukTexts = ukWiki.getPageText(Collections.singletonList(ukTitle));
+            if (ukTexts != null && !ukTexts.isEmpty() && ukTexts.get(0) != null) {
+                return ukTexts.get(0);
+            }
+        }
+        return null;
+    }
+
     Entity findHromadaFromUkWiki(Entity wdEntity) throws IOException {
         Sitelink ukSitelink = wdEntity.getSitelinks().get("ukwiki");
         if (ukSitelink == null) {
             return null;
         }
         String ukTitle = ukSitelink.getPageName();
-        List<String> ukTexts = ukWiki.getPageText(Collections.singletonList(ukTitle));
-        if (ukTexts == null || ukTexts.isEmpty() || ukTexts.get(0) == null) {
+        String ukText = fetchSitelinkedUkWikiText(ukTitle);
+        if (ukText == null) {
             return null;
         }
-        String ukText = ukTexts.get(0);
         String linkedHromadaUkTitle = extractUkrainianInfoboxHromada(ukText);
         if (linkedHromadaUkTitle == null) {
             return null;

@@ -619,6 +619,135 @@ class UkraineSettlementsUpdaterTest {
                 "Raionul Jașkiv (pre-2020), Cerkasî"));
     }
 
+    @Test
+    void selectsUkrainianOfficialNameValidInReferenceYear() {
+        Entity city = new Entity("Q158292");
+        Property officialName = new Property("P1448");
+        Property start = new Property("P580");
+        Property end = new Property("P582");
+        Claim current = new Claim(officialName, new LanguageString("uk", "Кропивницький"));
+        current.setId("current");
+        current.setRank(Rank.PREFERRED);
+        current.addQualifier(start, new Time(2016));
+        city.addClaim(officialName, current);
+        Claim russian = new Claim(officialName, new LanguageString("ru", "Кировоград"));
+        russian.setId("russian");
+        russian.setRank(Rank.NORMAL);
+        russian.addQualifier(start, new Time(1939));
+        russian.addQualifier(end, new Time(2016));
+        city.addClaim(officialName, russian);
+        Claim deprecated = new Claim(officialName, new LanguageString("uk", "Кірово"));
+        deprecated.setId("deprecated");
+        deprecated.setRank(Rank.DEPRECATED);
+        deprecated.addQualifier(start, new Time(2000));
+        deprecated.addQualifier(end, new Time(2020));
+        city.addClaim(officialName, deprecated);
+
+        assertEquals(null, UkraineSettlementsUpdater.ukrainianOfficialNameAt(city, 2014));
+
+        Claim in2014 = new Claim(officialName, new LanguageString("uk", "Кіровоград"));
+        in2014.setId("in-2014");
+        in2014.setRank(Rank.NORMAL);
+        in2014.addQualifier(start, new Time(1939));
+        in2014.addQualifier(end, new Time(2016));
+        city.addClaim(officialName, in2014);
+
+        assertEquals("Кіровоград", UkraineSettlementsUpdater.ukrainianOfficialNameAt(city, 2014));
+    }
+
+    @Test
+    void acceptsUkrainianOfficialNameWithEndDateButNoStartDate() {
+        Entity town = new Entity("Q2391367");
+        Property officialName = new Property("P1448");
+        Property start = new Property("P580");
+        Property end = new Property("P582");
+        Claim current = new Claim(officialName, new LanguageString("uk", "Калинопіль"));
+        current.setId("current");
+        current.setRank(Rank.PREFERRED);
+        current.addQualifier(start, new Time(2024));
+        town.addClaim(officialName, current);
+        Claim endedBefore = new Claim(officialName, new LanguageString("uk", "Калниболота"));
+        endedBefore.setId("ended-before");
+        endedBefore.setRank(Rank.NORMAL);
+        endedBefore.addQualifier(end, new Time(1793));
+        town.addClaim(officialName, endedBefore);
+
+        assertEquals(null, UkraineSettlementsUpdater.ukrainianOfficialNameAt(town, 2014));
+
+        Claim former = new Claim(officialName, new LanguageString("uk", "Катеринопіль"));
+        former.setId("former");
+        former.setRank(Rank.NORMAL);
+        former.addQualifier(end, new Time(2024));
+        town.addClaim(officialName, former);
+
+        assertEquals("Катеринопіль", UkraineSettlementsUpdater.ukrainianOfficialNameAt(town, 2014));
+    }
+
+    @Test
+    void comparesNameStemsAcrossTransliterationRules() {
+        assertTrue(UkraineSettlementsUpdater.haveSameNameStem("Bîrlivka", "Bârlivka"));
+        assertTrue(UkraineSettlementsUpdater.haveSameNameStem("Ciîhîrîn", "Ciâhârân"));
+        assertFalse(UkraineSettlementsUpdater.haveSameNameStem("Bohacivka", "Bahacivka"));
+    }
+
+    @Test
+    void listsPossibleExistingTitlesOfMissingSettlement() {
+        List<String> titles = UkraineSettlementsUpdater.possibleExistingTitles(
+                "Kâslivka", "Zvenâhorodka", "Horodâșce", "Raionul Horodîșce (pre-2020), Cerkasî");
+
+        assertTrue(titles.contains("Kâslivka"));
+        assertTrue(titles.contains("Kîslivka"));
+        assertTrue(titles.contains("Kâslivka, Zvenâhorodka"));
+        assertTrue(titles.contains("Kîslivka, Zvenîhorodka"));
+        assertTrue(titles.contains("Kîslivka, Horodîșce"));
+        assertTrue(titles.contains("Kâslivka, Horodâșce"));
+        assertEquals(titles.size(), new java.util.HashSet<>(titles).size());
+    }
+
+    @Test
+    void renamesOldRaionAndOldCommuneTitles() {
+        assertEquals("Raionul Monastârâșce, Cerkasî",
+                UkraineSettlementsUpdater.renameOldRaionTitle(
+                        "Raionul Monastîrîșce, Cerkasî", "Monastârâșce"));
+        assertEquals("Raionul Zvenâhorodka (pre-2020), Cerkasî",
+                UkraineSettlementsUpdater.renameOldRaionTitle(
+                        "Raionul Zvenîhorodka (pre-2020), Cerkasî", "Zvenâhorodka"));
+
+        assertEquals("Comuna Kobrânova Hreblea, Talne",
+                UkraineSettlementsUpdater.renameOldCommuneTitle(
+                        "Comuna Kobrînova Hreblea, Talne", "Kobrânova Hreblea", "Talne", "Talne"));
+        assertEquals("Comuna Antonivka, Monastârâșce",
+                UkraineSettlementsUpdater.renameOldCommuneTitle(
+                        "Comuna Antonivka, Monastîrîșce", null, "Monastîrîșce", "Monastârâșce"));
+        assertEquals("Comuna Stepankî, raionul Cerkasî, regiunea Cerkasî",
+                UkraineSettlementsUpdater.renameOldCommuneTitle(
+                        "Comuna Stepankî, raionul Cerkasî, regiunea Cerkasî",
+                        "Stepankî", "Cerkasî", "Cerkasî"));
+        assertEquals("Comuna Bârlivka",
+                UkraineSettlementsUpdater.renameOldCommuneTitle(
+                        "Comuna Bîrlivka", "Bârlivka", null, null));
+        assertEquals("Kobrînova Hreblea",
+                UkraineSettlementsUpdater.oldCommuneNameFromTitle("Comuna Kobrînova Hreblea, Talne"));
+    }
+
+    @Test
+    void replacesOnlyTheBoldLeadName() {
+        assertEquals("'''Bârlivka''' (în {{uk|Бирлівка}}) a fost o comună. Bîrlivka",
+                UkraineSettlementsUpdater.replaceLeadBoldName(
+                        "'''Bîrlivka''' (în {{uk|Бирлівка}}) a fost o comună. Bîrlivka",
+                        "Bârlivka"));
+    }
+
+    @Test
+    void replacesBoldLeadNameOfAlreadyRenamedArticle() {
+        assertEquals("'''Mejârici''' (în {{uk|Межиріч}}) a fost o comună",
+                UkraineSettlementsUpdater.replaceLeadBoldName(
+                        "'''Mejîrici''' (în {{uk|Межиріч}}) a fost o comună", "Mejârici"));
+        assertEquals("'''Kirove''' a fost o comună",
+                UkraineSettlementsUpdater.replaceLeadBoldName(
+                        "'''Kirove''' a fost o comună", "Sahunivka"));
+    }
+
     private static void addItemClaim(Entity entity, String propertyId, String targetId) {
         Property property = new Property(propertyId);
         Claim claim = new Claim(property, new Item(new Entity(targetId)));
