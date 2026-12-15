@@ -13,6 +13,7 @@ import java.lang.management.MemoryUsage;
 import java.text.ParseException;
 import java.text.RuleBasedCollator;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
@@ -63,7 +64,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         "Categorie:Sate din regiunea %s",
         "Categorie:Așezări de tip urban din regiunea %s",
         "Categorie:Orașe raionale din regiunea %s",
-        "Categorie:Orașe regionale din regiunea %s"
+        "Categorie:Orașe regionale din regiunea %s",
+        "Categorie:Așezări rurale din regiunea %s"
     };
 
     /** P131 = "located in administrative territorial entity" */
@@ -106,9 +108,27 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private static final String VILLAGE_QID = "Q21672098";
     private static final String HUMAN_SETTLEMENT_QID = "Q486972";
 
+    /** Instance-of values of rural settlements (селище), written as hamlets on rowiki:
+     *  human settlement, rural settlement in Ukraine, posyolok, hamlet */
+    private static final Set<String> HAMLET_TYPE_QIDS = Set.of(
+            HUMAN_SETTLEMENT_QID, "Q121366249", "Q2514025", "Q5084");
+    /** Q532 = "village", sometimes used instead of Q21672098 */
+    private static final String GENERIC_VILLAGE_QID = "Q532";
+
+    private static final Pattern VILLAGE_CATEGORY_LINK_PATTERN =
+            Pattern.compile("(\\[\\[\\s*Categorie\\s*:\\s*)Sate din ");
+    private static final Pattern HAMLET_CATEGORY_LINK_PATTERN =
+            Pattern.compile("\\[\\[\\s*(Categorie:Așezări rurale din [^|\\]]+?)\\s*(?:\\|[^\\]]*)?\\]\\]");
+
     /** Instance-of values of the settlements for which missing articles are created */
     private static final String[] MISSING_SETTLEMENT_TYPE_QIDS = {VILLAGE_QID,
-        URBAN_TYPE_SETTLEMENT_QID, URBAN_SETTLEMENT_QID, RAIONAL_CITY_QID, REGIONAL_CITY_QID};
+        URBAN_TYPE_SETTLEMENT_QID, URBAN_SETTLEMENT_QID, RAIONAL_CITY_QID, REGIONAL_CITY_QID,
+        HUMAN_SETTLEMENT_QID, "Q121366249", "Q2514025", GENERIC_VILLAGE_QID, "Q5084"};
+
+    /** Instance-of values excluding an item from missing-article creation: neighbourhood,
+     *  quarter, former administrative entity, former entity, ghost town, abandoned village */
+    private static final String[] MISSING_SETTLEMENT_EXCLUDED_TYPE_QIDS = {"Q123705",
+        "Q2983893", "Q19953632", "Q15893266", "Q74047", "Q350895"};
 
     private static final Pattern DISAMBIGUATION_TEMPLATE_PATTERN =
             Pattern.compile("(?iu)\\{\\{\\s*(?:dezambiguizare|dezambig|dez|disambig|dab)\\s*[|}]");
@@ -116,10 +136,17 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     /** Q114072597 = "former district of Ukraine" */
     private static final String FORMER_DISTRICT_QID = "Q114072597";
 
-    /** Regions where the settlement's existing Romanian name/title predates the 2020 reform
-     *  and must be kept as-is, instead of being replaced/renamed using the new raion/hromada. */
-    private static final Set<String> SPECIAL_RO_NAME_REGIONS =
-            Set.of("Transcarpatia", "Odesa", "Cernăuți");
+    /** Regions where existing Romanian names/titles predate the 2020 reform and are kept as-is
+     *  (Romanian labels are preferred over transliterations), instead of being renamed. */
+    private static final Set<String> RO_NAME_REGIONS = Set.of("Cernăuți");
+
+    /** Regions where Romanian names are kept only within {@link #RO_NAME_RAION_QIDS}. */
+    private static final Set<String> PARTIAL_RO_NAME_REGIONS = Set.of("Transcarpatia", "Odesa");
+
+    /** New raions where Romanian names are kept: Rahiv, Tiachiv (Transcarpatia),
+     *  Izmail, Bolhrad, Cetatea Albă (Odesa). */
+    private static final Set<String> RO_NAME_RAION_QIDS = Set.of(
+            "Q103820074", "Q104539085", "Q103842911", "Q103842904", "Q103842889");
 
     /** Old raions and old communes are named after their capital/eponym as named in January 2014. */
     static final long HISTORICAL_NAME_REFERENCE_YEAR = 2014;
@@ -200,6 +227,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private PrintWriter textChangesReport;
     private PrintWriter missingSettlementsReport;
     private final Set<String> loggedRaionMismatches = new LinkedHashSet<>();
+    private final Set<String> checkedHamletCategories = new LinkedHashSet<>();
     private final Set<String> loggedRaionInteriorCircumflex = new LinkedHashSet<>();
     private Map<String, OldCommuneData> oldCommunes = new LinkedHashMap<>();
     private Map<String, OldRaionData> oldRaions = new LinkedHashMap<>();
@@ -346,6 +374,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private static String settlementTypeFromPattern(String pattern) {
         if (pattern.startsWith("Categorie:Sate")) {
             return "un sat";
+        } else if (pattern.startsWith("Categorie:Așezări rurale")) {
+            return "o așezare rurală";
         } else if (pattern.startsWith("Categorie:Așezări de tip urban")) {
             return "o așezare de tip urban";
         } else {
@@ -376,9 +406,16 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     + ": " + e.getMessage());
         }
 
-        // Transcarpatia/Odesa/Cernăuți keep their pre-existing Romanian name/title;
+        boolean hamlet = wdEntity != null && ("un sat".equals(settlementType)
+                || "o așezare rurală".equals(settlementType))
+                && classifySettlement(wdEntity) == SettlementType.HAMLET;
+        if (hamlet) {
+            settlementType = "o așezare rurală";
+        }
+
+        // Areas with Romanian names keep their pre-existing Romanian name/title;
         // elsewhere the settlement is (re)named after a transliteration of its Ukrainian name.
-        boolean useExistingRoName = SPECIAL_RO_NAME_REGIONS.contains(regionName);
+        boolean useExistingRoName = prefersRomanianNames(regionName, raionEntity);
         String settlementName = resolveSettlementName(pageName, wdEntity, useExistingRoName);
         String oldNames = buildOldNamesParameters(wdEntity);
         if (oldNames != null) {
@@ -391,7 +428,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
         // Hromada QID and name
         String hromadaQid = hromadaEntity != null ? hromadaEntity.getId() : null;
-        String hromadaName = computeHromadaLabel(hromadaEntity, regionName);
+        String hromadaName = computeHromadaLabel(hromadaEntity, regionName, useExistingRoName);
 
         // New raion QID and name
         String raionQid = raionEntity != null ? raionEntity.getId() : null;
@@ -402,7 +439,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         if (!useExistingRoName) {
             boolean plainNamePreferred = "un oraș".equals(settlementType) || isUrbanTypeSettlement(wdEntity);
             String proposedTitle = proposeTitle(pageName, settlementName, raionName,
-                    hromadaEntity, regionName, plainNamePreferred);
+                    hromadaEntity, false, plainNamePreferred);
             if (proposedTitle != null && !proposedTitle.equals(pageName)) {
                 StringBuilder renamingLine = new StringBuilder();
                 renamingLine.append(pageName).append(" --> ").append(proposedTitle);
@@ -442,7 +479,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         String oldRaionLink = extractMatch(OLD_RAION_LINK_PATTERN, singleVillageCommune
                 ? intro.substring(Math.max(0, intro.indexOf("'''"))) : intro);
         boolean wasOldResidence = !singleVillageCommune && RESIDENCE_PATTERN.matcher(intro).find();
-        registerOldCommune(oldCommuneLink, oldRaionLink, wdEntity, hromadaEntity, hromadaName,
+        registerOldCommune(oldCommuneLink, oldRaionLink, wdEntity, hromadaEntity, raionEntity,
+                hromadaName,
                 pageName);
         try {
             registerOldRaion(oldRaionLink, wdEntity, raionEntity, raionName);
@@ -470,6 +508,10 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     leadBoldName(intro), settlementName);
         } else {
             newArticleText = replaceInitialAdministrativePhrase(normalizedPageText, newIntro);
+        }
+        if (hamlet) {
+            newArticleText = toHamletCategories(newArticleText);
+            ensureHamletCategories(hamletCategories(newArticleText), textChangesReport);
         }
 
         System.out.println("=== " + pageName + " ===");
@@ -615,10 +657,18 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         for (String typeQid : MISSING_SETTLEMENT_TYPE_QIDS) {
             types.append(" wd:").append(typeQid);
         }
+        StringBuilder excludedTypes = new StringBuilder();
+        for (String typeQid : MISSING_SETTLEMENT_EXCLUDED_TYPE_QIDS) {
+            excludedTypes.append(" wd:").append(typeQid);
+        }
         return "SELECT DISTINCT ?item WHERE {\n"
-                + "  ?item wdt:P131+ wd:" + regionQid + " ; wdt:P31 ?type .\n"
+                + "  ?item wdt:P131+ wd:" + regionQid + " ; wdt:P31 ?type ; wdt:P17 wd:Q212 .\n"
                 + "  VALUES ?type {" + types + " }\n"
                 + "  FILTER NOT EXISTS { ?item wdt:P576 [] }\n"
+                + "  FILTER NOT EXISTS { ?item wdt:P31 ?excluded . VALUES ?excluded {"
+                + excludedTypes + " } }\n"
+                + "  FILTER NOT EXISTS { ?item schema:description ?description ."
+                + " FILTER(LANG(?description) = \"uk\" && CONTAINS(LCASE(?description), \"колишн\")) }\n"
                 + "  FILTER NOT EXISTS { [] schema:about ?item ;"
                 + " schema:isPartOf <https://ro.wikipedia.org/> }\n"
                 + "}";
@@ -690,11 +740,6 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             missingSettlementsReport.println("SKIPPED " + qid + ": unsupported settlement type");
             return;
         }
-        String name = trimToNull(resolveSettlementName("", entity,
-                SPECIAL_RO_NAME_REGIONS.contains(regionName)));
-        if (name == null) {
-            name = trimToNull(resolveSettlementName("", entity, false));
-        }
         Entity hromada = findHromada(entity);
         if (hromada == null) {
             hromada = findHromadaFromUkWiki(entity);
@@ -703,7 +748,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         if (raion == null && hromada != null) {
             raion = findAncestorEntityByLabel(hromada, "raion", 2);
         }
-        String hromadaName = computeHromadaLabel(hromada, regionName);
+        boolean preferRomanian = prefersRomanianNames(regionName, raion);
+        String name = trimToNull(resolveSettlementName("", entity, preferRomanian));
+        if (name == null) {
+            name = trimToNull(resolveSettlementName("", entity, false));
+        }
+        String hromadaName = computeHromadaLabel(hromada, regionName, preferRomanian);
         String raionName = computeRaionName(raion, regionName);
         if (name == null || hromada == null || hromadaName == null
                 || raion == null || raionName == null) {
@@ -716,7 +766,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         Entity oldRaion = findHistoricalRaion(entity, raion);
         String oldRaionTitle = oldRaion != null && oldRaion.getSitelinks().get("rowiki") != null
                 ? oldRaion.getSitelinks().get("rowiki").getPageName() : null;
-        String oldRaionName = resolveHistoricalRaionName(oldRaion, regionName);
+        String oldRaionName = resolveHistoricalRaionName(oldRaion, preferRomanian);
 
         List<String> titlesToCheck = new ArrayList<>(new LinkedHashSet<>(possibleExistingTitles(
                 name, raionName, oldRaionName, oldRaionTitle)));
@@ -737,8 +787,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             return;
         }
 
-        boolean plainNamePreferred = type != SettlementType.VILLAGE;
-        String title = proposeTitle("", name, raionName, hromada, regionName, plainNamePreferred);
+        boolean plainNamePreferred = type != SettlementType.VILLAGE && type != SettlementType.HAMLET;
+        String title = proposeTitle("", name, raionName, hromada, preferRomanian, plainNamePreferred);
         if (title == null || wiki.exists(Collections.singletonList(title))[0]) {
             missingSettlementsReport.println("SKIPPED " + qid + " (" + name
                     + "): no free title, last candidate " + title);
@@ -762,6 +812,9 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             categories.add(oldRaionCategory);
         }
         String articleText = composeMissingSettlementArticle(intro, categories);
+        if (type == SettlementType.HAMLET) {
+            ensureHamletCategories(categories, missingSettlementsReport);
+        }
 
         missingSettlementsReport.println("-------- " + title + " [" + entity.getId() + "] -------");
         missingSettlementsReport.println(articleText);
@@ -792,11 +845,75 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         registerNewHromada(hromada, raion, raionName, entity, name, regionName);
     }
 
+    static String toHamletCategories(String text) {
+        return VILLAGE_CATEGORY_LINK_PATTERN.matcher(text).replaceAll("$1Așezări rurale din ");
+    }
+
+    static List<String> hamletCategories(String text) {
+        List<String> categories = new ArrayList<>();
+        Matcher matcher = HAMLET_CATEGORY_LINK_PATTERN.matcher(text);
+        while (matcher.find()) {
+            categories.add(matcher.group(1));
+        }
+        return categories;
+    }
+
+    /**
+     * Text of a Ukrainian hamlet category, mirroring the village category tree, or null
+     * if the title is not one of the known hamlet categories.
+     */
+    static String hamletCategoryText(String category) {
+        String name = category.replaceFirst("^Categorie:", "");
+        if (name.equals("Așezări rurale din Ucraina")) {
+            return "[[Categorie:Localități din Ucraina după clasificare|Așezare rurală]]";
+        }
+        if (name.equals("Așezări rurale din Ucraina după regiune")
+                || name.equals("Așezări rurale din Ucraina după raion")) {
+            return "[[Categorie:Așezări rurale din Ucraina| ]]";
+        }
+        Matcher matcher = Pattern.compile("^Așezări rurale din regiunea (.+) după raion$").matcher(name);
+        if (matcher.matches()) {
+            return "[[Categorie:Așezări rurale din regiunea " + matcher.group(1) + "| ]]";
+        }
+        matcher = Pattern.compile("^Așezări rurale din regiunea (.+)$").matcher(name);
+        if (matcher.matches()) {
+            return "[[Categorie:Așezări rurale din Ucraina după regiune|" + matcher.group(1) + "]]\n"
+                    + "[[Categorie:Regiunea " + matcher.group(1) + "| ]]";
+        }
+        matcher = Pattern.compile("^Așezări rurale din raionul ([^,]+), (.+)$").matcher(name);
+        if (matcher.matches()) {
+            String raion = matcher.group(1);
+            String region = matcher.group(2);
+            return "[[Categorie:Așezări rurale din regiunea " + region + " după raion|" + raion + "]]\n"
+                    + "[[Categorie:Așezări rurale din Ucraina după raion|" + raion + ", " + region + "]]\n"
+                    + "[[Categorie:Raionul " + raion + ", " + region + "| ]]";
+        }
+        return null;
+    }
+
+    /** Creates the missing hamlet categories among {@code categories}, and their parents. */
+    private void ensureHamletCategories(Collection<String> categories, PrintWriter report)
+            throws IOException {
+        for (String category : categories) {
+            String text = hamletCategoryText(category);
+            if (text == null || !checkedHamletCategories.add(category)
+                    || wiki.exists(Collections.singletonList(category))[0]) {
+                continue;
+            }
+            report.println("-------- " + category + " -------");
+            report.println(text);
+            report.println(shouldApplyChanges() ? "CREATED " + category : "PROPOSED " + category);
+            applyArticleChange(category, text, "Creare categorie");
+            ensureHamletCategories(hamletCategories(text), report);
+        }
+    }
+
     private static String missingSettlementTypePhrase(SettlementType type) {
         return switch (type) {
             case REGIONAL_CITY, RAIONAL_CITY -> "un oraș";
             case URBAN_SETTLEMENT -> "o așezare de tip urban";
             case VILLAGE -> "un sat";
+            case HAMLET -> "o așezare rurală";
             default -> null;
         };
     }
@@ -806,6 +923,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             case REGIONAL_CITY -> SETTLEMENT_CATEGORY_PATTERNS[3];
             case RAIONAL_CITY -> SETTLEMENT_CATEGORY_PATTERNS[2];
             case URBAN_SETTLEMENT -> SETTLEMENT_CATEGORY_PATTERNS[1];
+            case HAMLET -> SETTLEMENT_CATEGORY_PATTERNS[4];
             default -> SETTLEMENT_CATEGORY_PATTERNS[0];
         };
     }
@@ -958,7 +1076,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         String regionSuffix = oldRaionTitle.contains(",")
                 ? oldRaionTitle.substring(oldRaionTitle.indexOf(',')) : "";
         String prefix = switch (type) {
-            case VILLAGE -> "Categorie:Sate din raionul ";
+            case VILLAGE, HAMLET -> "Categorie:Sate din raionul ";
             case URBAN_SETTLEMENT -> "Categorie:Așezări de tip urban din raionul ";
             default -> "Categorie:Orașe din raionul ";
         };
@@ -968,7 +1086,10 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         boolean[] exists = wiki.exists(candidates);
         for (int index = 0; index < candidates.size(); index++) {
             if (exists[index]) {
-                return candidates.get(index);
+                // hamlet categories follow the spelling of the sibling village category
+                return type == SettlementType.HAMLET
+                        ? candidates.get(index).replaceFirst("^Categorie:Sate din ", "Categorie:Așezări rurale din ")
+                        : candidates.get(index);
             }
         }
         return null;
@@ -982,7 +1103,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
      * Returns null if there is no candidate.
      */
     private String proposeTitle(String pageName, String settlementName, String raionName,
-            Entity hromadaEntity, String regionName, boolean plainNamePreferred) throws IOException {
+            Entity hromadaEntity, boolean preferRomanian, boolean plainNamePreferred) throws IOException {
         String last = null;
         if (plainNamePreferred) {
             if (isFreeTitle(settlementName, pageName)) {
@@ -998,7 +1119,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             return withRaion;
         }
         last = withRaion;
-        String hromadaCapitalName = findHromadaCapitalName(hromadaEntity, regionName);
+        String hromadaCapitalName = findHromadaCapitalName(hromadaEntity, preferRomanian);
         if (hromadaCapitalName != null) {
             last = settlementName + " (" + hromadaCapitalName + "), " + raionName;
         }
@@ -1309,7 +1430,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     }
 
     /**
-     * Resolves the settlement's display name/title. In {@link #SPECIAL_RO_NAME_REGIONS},
+     * Resolves the settlement's display name/title. Where {@link #prefersRomanianNames} holds,
      * the existing Romanian Wikidata label (i.e. the pre-2020-reform name) is kept;
      * elsewhere the Ukrainian label is transliterated instead, per the new naming convention.
      */
@@ -1423,8 +1544,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     }
 
     /**
-     * Resolves a raion name from P138 or its capital outside the three special regions.
-     * Special regions keep their existing Romanian name and are checked for internal î.
+     * Resolves a raion name from P138 or its capital outside areas with Romanian names.
+     * Those areas keep their existing Romanian name and are checked for internal î.
      */
     String computeRaionName(Entity raionEntity, String regionName) {
         if (raionEntity == null) {
@@ -1435,13 +1556,13 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             String romanianName = extractCleanRomanianName(raionEntity, "raion");
             return romanianName != null ? romanianName : existingName;
         }
-        if (SPECIAL_RO_NAME_REGIONS.contains(regionName)) {
+        if (prefersRomanianNames(regionName, raionEntity)) {
             String romanianName = extractCleanRomanianName(raionEntity, "raion");
             logRaionWithInteriorCircumflex(raionEntity, regionName, romanianName);
             return existingName;
         }
 
-        String calculatedName = findRaionNamingName(raionEntity, regionName);
+        String calculatedName = findRaionNamingName(raionEntity, false);
         if (calculatedName == null) {
             calculatedName = currentOfficialUkrainianRaionName(raionEntity);
         }
@@ -1485,7 +1606,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         return trimToNull(transliterationService.transliterate(cleanName, "uk"));
     }
 
-    private String findRaionNamingName(Entity raionEntity, String regionName) {
+    private String findRaionNamingName(Entity raionEntity, boolean preferRomanian) {
         Set<Claim> namedAfterClaims = raionEntity.getBestClaims(P138);
         if (namedAfterClaims != null) {
             for (Claim claim : namedAfterClaims) {
@@ -1494,7 +1615,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 }
                 try {
                     Entity namingEntity = getWikidataEntity(namedAfterItem.getEnt());
-                    String name = resolveEntityDisplayName(namingEntity, regionName);
+                    String name = resolveEntityDisplayName(namingEntity, preferRomanian);
                     if (name != null) {
                         return name;
                     }
@@ -1504,7 +1625,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 }
             }
         }
-        return findHromadaCapitalName(raionEntity, regionName);
+        return findHromadaCapitalName(raionEntity, preferRomanian);
     }
 
     private String transliterateRaionLabel(Entity raionEntity) {
@@ -1643,15 +1764,39 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
     /**
      * Resolves the display name to use for a naming-source entity (a hromada capital
-     * or a P138 "named after" value): in {@link #SPECIAL_RO_NAME_REGIONS} its Romanian
+     * or a P138 "named after" value): where Romanian names are preferred its Romanian
      * label is preferred, elsewhere its Ukrainian label is transliterated instead (its
      * Romanian label, if any, is ignored outside those regions).
      */
-    private String resolveEntityDisplayName(Entity entity, String regionName) {
+    private boolean prefersRomanianNames(String regionName, Entity raionEntity) {
+        return prefersRomanianNames(regionName, raionEntity != null
+                ? List.of(raionEntity.getId()) : List.of());
+    }
+
+    /**
+     * Whether existing Romanian names are kept instead of transliterating the Ukrainian ones:
+     * everywhere in {@link #RO_NAME_REGIONS}; in {@link #PARTIAL_RO_NAME_REGIONS} only if any
+     * of the given new raions is in {@link #RO_NAME_RAION_QIDS} or no raion is known.
+     */
+    static boolean prefersRomanianNames(String regionName, Collection<String> raionQids) {
+        if (RO_NAME_REGIONS.contains(regionName)) {
+            return true;
+        }
+        if (!PARTIAL_RO_NAME_REGIONS.contains(regionName)) {
+            return false;
+        }
+        if (raionQids == null || raionQids.isEmpty()) {
+            return true;
+        }
+        return raionQids.stream().map(UkraineSettlementsUpdater::normalizeQid)
+                .anyMatch(RO_NAME_RAION_QIDS::contains);
+    }
+
+    private String resolveEntityDisplayName(Entity entity, boolean preferRomanian) {
         if (entity == null) {
             return null;
         }
-        if (SPECIAL_RO_NAME_REGIONS.contains(regionName)) {
+        if (preferRomanian) {
             String roLabel = entity.getLabels().get("ro");
             if (roLabel != null) {
                 return substringBefore(roLabel, ",").trim();
@@ -1671,7 +1816,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
      * The name is derived from a P138 ("named after") claim if present, else the hromada capital (P36).
      * Also writes to the mismatch report if the first 3 chars of the hromada name differ from the naming name.
      */
-    private String computeHromadaLabel(Entity hromadaEntity, String regionName) {
+    private String computeHromadaLabel(Entity hromadaEntity, String regionName,
+            boolean preferRomanian) {
         if (hromadaEntity == null) {
             return null;
         }
@@ -1680,7 +1826,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         String hromadaType = determineHromadaType(hromadaEntity);
 
         // Find the naming source: P138 ("named after") first, then the capital (P36)
-        String namingName = findHromadaNamingName(hromadaEntity, regionName);
+        String namingName = findHromadaNamingName(hromadaEntity, preferRomanian);
 
         if (namingName == null) {
             // Fallback to extracting name from the hromada label itself
@@ -1732,7 +1878,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
      * Finds the name to use for a hromada by first checking its P138 ("named after")
      * claim, falling back to its P36 (capital) claim if no usable name is found there.
      */
-    private String findHromadaNamingName(Entity hromadaEntity, String regionName) {
+    private String findHromadaNamingName(Entity hromadaEntity, boolean preferRomanian) {
         if (hromadaEntity == null) {
             return null;
         }
@@ -1744,7 +1890,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 }
                 try {
                     Entity namedAfterEntity = getWikidataEntity(namedAfterItem.getEnt());
-                    String resolved = resolveEntityDisplayName(namedAfterEntity, regionName);
+                    String resolved = resolveEntityDisplayName(namedAfterEntity, preferRomanian);
                     if (resolved != null) {
                         return resolved;
                     }
@@ -1754,15 +1900,15 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 }
             }
         }
-        return findHromadaCapitalName(hromadaEntity, regionName);
+        return findHromadaCapitalName(hromadaEntity, preferRomanian);
     }
 
     /**
      * Finds the hromada capital's name by looking up the P36 (capital) claim.
-     * Returns the Romanian label of the capital in {@link #SPECIAL_RO_NAME_REGIONS},
+     * Returns the Romanian label of the capital where Romanian names are preferred,
      * or a transliterated Ukrainian label otherwise.
      */
-    private String findHromadaCapitalName(Entity hromadaEntity, String regionName) {
+    private String findHromadaCapitalName(Entity hromadaEntity, boolean preferRomanian) {
         if (hromadaEntity == null) {
             return null;
         }
@@ -1776,7 +1922,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             }
             try {
                 Entity capitalEntity = getWikidataEntity(capitalItem.getEnt());
-                String resolved = resolveEntityDisplayName(capitalEntity, regionName);
+                String resolved = resolveEntityDisplayName(capitalEntity, preferRomanian);
                 if (resolved != null) {
                     return resolved;
                 }
@@ -1813,7 +1959,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     }
 
     private void registerOldCommune(String communeLink, String oldRaionLink, Entity villageEntity,
-            Entity hromadaEntity, String hromadaName, String villagePageName) {
+            Entity hromadaEntity, Entity raionEntity, String hromadaName, String villagePageName) {
         String communeTitle = wikilinkTarget(communeLink);
         if (communeTitle == null || villageEntity == null) {
             return;
@@ -1825,6 +1971,9 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         }
         if (hromadaEntity != null && hromadaName != null) {
             commune.hromadas.put(hromadaEntity.getId(), new HromadaData(hromadaEntity, hromadaName));
+        }
+        if (raionEntity != null) {
+            commune.raionIds.add(normalizeQid(raionEntity.getId()));
         }
     }
 
@@ -1868,7 +2017,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         Long disestablishedYear = findCommuneDisestablishedYear(communeEntity, commune);
         String oldName = oldCommuneNameFromTitle(title);
         String newName = acceptedHistoricalName(oldName,
-                computeHistoricalUnitName(communeEntity, regionName), title,
+                computeHistoricalUnitName(communeEntity,
+                        prefersRomanianNames(regionName, commune.raionIds)), title,
                 oldCommunesReport);
         String intro = extractIntro(pageText);
         String newIntro = null;
@@ -1912,7 +2062,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
         String oldRaionName = commune.oldRaionTitle != null
                 ? historicalRaionNameFromTitle(commune.oldRaionTitle) : null;
-        String newRaionName = resolveOldRaionNewName(commune.oldRaionTitle, regionName);
+        String newRaionName = resolveOldRaionNewName(commune.oldRaionTitle, regionName,
+                commune.raionIds);
         moveHistoricalArticle(title,
                 renameOldCommuneTitle(title, newName, oldRaionName, newRaionName),
                 oldCommunesReport);
@@ -2131,7 +2282,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             throws IOException, WikibaseException {
         Entity capital = firstClaimedEntity(raion.entity, P36);
         String capitalName = capital != null
-                ? resolveEntityDisplayName(capital, raion.regionName)
+                ? resolveEntityDisplayName(capital, prefersRomanianNames(raion.regionName, raion.entity))
                 : null;
         String ukrainianName = preferredUkrainianName(raion.entity);
         StringBuilder text = new StringBuilder("{{Infocaseta Așezare}}\n");
@@ -2176,7 +2327,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             }
             try {
                 Entity entity = getWikidataEntity(normalizedId);
-                String name = resolveHistoricalRaionName(entity, raion.regionName);
+                String name = resolveHistoricalRaionName(entity,
+                        prefersRomanianNames(raion.regionName, raion.entity));
                 if (entity != null && isFormerDistrict(entity) && name != null) {
                     oldRaions.add(new RaionReference(normalizeQid(entity.getId()), name));
                 } else {
@@ -2211,12 +2363,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         return count == 1 ? "fostului raion" : "fostelor raioane";
     }
 
-    String resolveHistoricalRaionName(Entity entity, String regionName) {
+    String resolveHistoricalRaionName(Entity entity, boolean preferRomanian) {
         if (entity == null) {
             return null;
         }
         String romanian = extractCleanRomanianName(entity, "raion");
-        String computed = computeHistoricalUnitName(entity, regionName);
+        String computed = computeHistoricalUnitName(entity, preferRomanian);
         if (computed != null && (romanian == null || haveSameNameStem(romanian, computed))) {
             return computed;
         }
@@ -2244,10 +2396,10 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
      * Name of a pre-2020 unit (old raion or old commune), following the new-raion rules: taken
      * from its P138 eponym, else its P36 capital, as that entity was named in
      * {@link #HISTORICAL_NAME_REFERENCE_YEAR}, transliterated. Returns null in
-     * {@link #SPECIAL_RO_NAME_REGIONS}, where existing Romanian names are kept.
+     * areas where existing Romanian names are kept (see {@link #prefersRomanianNames}).
      */
-    String computeHistoricalUnitName(Entity unit, String regionName) {
-        if (unit == null || SPECIAL_RO_NAME_REGIONS.contains(regionName)) {
+    String computeHistoricalUnitName(Entity unit, boolean preferRomanian) {
+        if (unit == null || preferRomanian) {
             return null;
         }
         for (Property property : List.of(P138, P36)) {
@@ -2260,7 +2412,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     continue;
                 }
                 try {
-                    String name = nameAtReferenceYear(getWikidataEntity(namingItem.getEnt()), regionName);
+                    String name = nameAtReferenceYear(getWikidataEntity(namingItem.getEnt()));
                     if (name != null) {
                         return name;
                     }
@@ -2273,7 +2425,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         return null;
     }
 
-    private String nameAtReferenceYear(Entity entity, String regionName) {
+    private String nameAtReferenceYear(Entity entity) {
         if (entity == null) {
             return null;
         }
@@ -2282,7 +2434,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             return trimToNull(transliterationService.transliterate(
                     substringBefore(officialName, ",").trim(), "uk"));
         }
-        return resolveEntityDisplayName(entity, regionName);
+        return resolveEntityDisplayName(entity, false);
     }
 
     /**
@@ -2434,8 +2586,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
      * Name (per {@link #computeHistoricalUnitName}) of the old raion linked as {@code linkedTitle},
      * or null if it cannot be determined. Cached per region.
      */
-    private String resolveOldRaionNewName(String linkedTitle, String regionName)
-            throws IOException, WikibaseException {
+    private String resolveOldRaionNewName(String linkedTitle, String regionName,
+            Collection<String> fallbackRaionIds) throws IOException, WikibaseException {
         if (linkedTitle == null) {
             return null;
         }
@@ -2449,8 +2601,11 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         Entity entity = oldRaion != null
                 ? findHistoricalRaionEntity(oldRaion, lookupTitle)
                 : getWikidataEntityByArticle("rowiki", lookupTitle);
+        Collection<String> raionIds = oldRaion != null && !oldRaion.successors.isEmpty()
+                ? oldRaion.successors.keySet() : fallbackRaionIds;
         String newName = acceptedHistoricalName(historicalRaionNameFromTitle(lookupTitle),
-                computeHistoricalUnitName(entity, regionName), lookupTitle, oldRaionsReport);
+                computeHistoricalUnitName(entity, prefersRomanianNames(regionName, raionIds)),
+                lookupTitle, oldRaionsReport);
         oldRaionNewNames.put(linkedTitle, Optional.ofNullable(newName));
         return newName;
     }
@@ -2608,7 +2763,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 }
                 Entity settlement = getWikidataEntity(item.getEnt());
                 if (settlement != null) {
-                    String name = resolveEntityDisplayName(settlement, hromada.regionName);
+                    String name = resolveEntityDisplayName(settlement,
+                            prefersRomanianNames(hromada.regionName, hromada.raion));
                     if (name != null) {
                         hromada.settlements.put(settlement.getId(),
                                 new HromadaSettlement(settlement, name));
@@ -2698,7 +2854,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                         || type == SettlementType.HAMLET) && links.size() > 6;
                 String label = links.size() == 1 ? type.singular() : type.plural();
                 String enumeration = summarized
-                        ? links.size() + " " + (type == SettlementType.VILLAGE ? "sate" : "cătune")
+                        ? links.size() + " " + (type == SettlementType.VILLAGE ? "sate" : "așezări rurale")
                         : joinWithAnd(links);
                 summaryParts.add(formatSettlementGroupSummary(
                         type, label, enumeration, summarized));
@@ -2729,10 +2885,10 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     || types.contains(URBAN_TYPE_SETTLEMENT_QID)) {
                 return SettlementType.URBAN_SETTLEMENT;
             }
-            if (types.contains(VILLAGE_QID)) {
+            if (types.contains(VILLAGE_QID) || types.contains(GENERIC_VILLAGE_QID)) {
                 return SettlementType.VILLAGE;
             }
-            return types.contains(HUMAN_SETTLEMENT_QID)
+            return types.stream().anyMatch(HAMLET_TYPE_QIDS::contains)
                     ? SettlementType.HAMLET : SettlementType.UNKNOWN;
         }
 
@@ -2767,7 +2923,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             RAIONAL_CITY("orașul raional", "orașele raionale"),
             URBAN_SETTLEMENT("așezarea de tip urban", "așezările de tip urban"),
             VILLAGE("satul", "satele"),
-            HAMLET("cătunul", "cătunele"),
+            HAMLET("așezarea rurală", "așezările rurale"),
             UNKNOWN("", "");
 
             private final String singular;
@@ -2849,7 +3005,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             disestablishedYear = 2020L;
             oldRaionsReport.println("DEFAULTED " + articleTitle + ": P576 missing, using 2020");
         }
-        String newName = resolveOldRaionNewName(oldRaion.title, regionName);
+        String newName = resolveOldRaionNewName(oldRaion.title, regionName, Set.of());
 
         String intro = extractIntro(pageText);
         String newIntro = rewriteOldRaionIntro(pageText, disestablishedYear, oldRaion);
@@ -3269,6 +3425,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         private String oldRaionTitle;
         private final Map<String, Entity> villages = new LinkedHashMap<>();
         private final Map<String, HromadaData> hromadas = new LinkedHashMap<>();
+        private final Set<String> raionIds = new LinkedHashSet<>();
 
         private OldCommuneData(String title) {
             this.title = title;

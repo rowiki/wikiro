@@ -591,6 +591,49 @@ class UkraineSettlementsUpdaterTest {
     }
 
     @Test
+    void classifiesRuralSettlementsAsHamlets() {
+        Entity rural = new Entity("Q1");
+        addItemClaim(rural, "P31", "Q121366249");
+        assertEquals(UkraineSettlementsUpdater.SettlementType.HAMLET,
+                UkraineSettlementsUpdater.classifySettlement(rural));
+
+        Entity village = new Entity("Q2");
+        addItemClaim(village, "P31", "Q486972");
+        addItemClaim(village, "P31", "Q532");
+        assertEquals(UkraineSettlementsUpdater.SettlementType.VILLAGE,
+                UkraineSettlementsUpdater.classifySettlement(village));
+    }
+
+    @Test
+    void convertsVillageCategoriesToHamletCategories() {
+        String text = "x\n[[Categorie:Sate din raionul Drabiv, Cerkasî|Așanivka]]\n"
+                + "[[Categorie:Sate din regiunea Cerkasî|Așanivka]]\n[[Categorie:Localități]]";
+        String converted = UkraineSettlementsUpdater.toHamletCategories(text);
+        assertEquals("x\n[[Categorie:Așezări rurale din raionul Drabiv, Cerkasî|Așanivka]]\n"
+                + "[[Categorie:Așezări rurale din regiunea Cerkasî|Așanivka]]\n[[Categorie:Localități]]",
+                converted);
+        assertEquals(java.util.List.of("Categorie:Așezări rurale din raionul Drabiv, Cerkasî",
+                "Categorie:Așezări rurale din regiunea Cerkasî"),
+                UkraineSettlementsUpdater.hamletCategories(converted));
+    }
+
+    @Test
+    void describesHamletCategoryTree() {
+        assertEquals("[[Categorie:Așezări rurale din regiunea Cerkasî după raion|Drabiv]]\n"
+                + "[[Categorie:Așezări rurale din Ucraina după raion|Drabiv, Cerkasî]]\n"
+                + "[[Categorie:Raionul Drabiv, Cerkasî| ]]",
+                UkraineSettlementsUpdater.hamletCategoryText(
+                        "Categorie:Așezări rurale din raionul Drabiv, Cerkasî"));
+        assertEquals("[[Categorie:Așezări rurale din Ucraina după regiune|Cerkasî]]\n"
+                + "[[Categorie:Regiunea Cerkasî| ]]",
+                UkraineSettlementsUpdater.hamletCategoryText("Categorie:Așezări rurale din regiunea Cerkasî"));
+        assertEquals("[[Categorie:Așezări rurale din regiunea Cerkasî| ]]",
+                UkraineSettlementsUpdater.hamletCategoryText(
+                        "Categorie:Așezări rurale din regiunea Cerkasî după raion"));
+        assertEquals(null, UkraineSettlementsUpdater.hamletCategoryText("Categorie:Așezări rurale din România"));
+    }
+
+    @Test
     void summarizesLargeVillageGroupWithoutRepeatingLabel() {
         String composition = UkraineSettlementsUpdater.formatSettlementGroupSummary(
                 UkraineSettlementsUpdater.SettlementType.VILLAGE,
@@ -757,6 +800,19 @@ class UkraineSettlementsUpdaterTest {
     }
 
     @Test
+    void prefersRomanianNamesOnlyInCernautiAndSelectedRaions() {
+        assertTrue(UkraineSettlementsUpdater.prefersRomanianNames("Cernăuți", java.util.List.of()));
+        assertTrue(UkraineSettlementsUpdater.prefersRomanianNames("Transcarpatia",
+                java.util.List.of("Q103820074")));
+        assertTrue(UkraineSettlementsUpdater.prefersRomanianNames("Odesa",
+                java.util.List.of("Q1", "103842889")));
+        assertFalse(UkraineSettlementsUpdater.prefersRomanianNames("Odesa",
+                java.util.List.of("Q1")));
+        assertFalse(UkraineSettlementsUpdater.prefersRomanianNames("Cerkasî",
+                java.util.List.of("Q103820074")));
+    }
+
+    @Test
     void removesTipAsezareFromInfobox() {
         assertEquals("{{Infocaseta Așezare\n|nume=X\n}}\n'''X''' este un sat.",
                 UkraineSettlementsUpdater.normalizeInfobox(
@@ -808,7 +864,8 @@ class UkraineSettlementsUpdaterTest {
         }
 
         private String resolveHistoricalRaionNameForTest(Entity entity, String regionName) {
-            return resolveHistoricalRaionName(entity, regionName);
+            return resolveHistoricalRaionName(entity,
+                    prefersRomanianNames(regionName, java.util.List.of()));
         }
     }
 }
