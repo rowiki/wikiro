@@ -739,6 +739,43 @@ class UkraineSettlementsUpdaterTest {
     }
 
     @Test
+    void convertsSingleVillageCommuneArticleIntoVillageArticle() {
+        String article = "{{Infocaseta Așezare\n|tip_asezare = Comună\n|nume=Hudzivka\n"
+                + "|resedinta=Hudzivka\n|p1=Hudzivka\n|componenta_stil=para\n|altitudine=163\n}}\n\n"
+                + "'''Hudzivka''' (în {{uk|Гудзівка}}) este o comună în [[Raionul Zvenîhorodka, Cerkasî"
+                + "|raionul Zvenîhorodka]], [[regiunea Cerkasî]], [[Ucraina]], formată numai din satul de "
+                + "reședință.\n== Demografie ==\n|caption=Componența lingvistică a comunei Hudzivka\n"
+                + "majoritatea populației comunei Hudzivka era vorbitoare\n";
+        String intro = "'''Hudzivka''' este un sat. Până în 2020, a format singur o comună.";
+
+        assertEquals("{{Infocaseta Așezare\n|tip_asezare = Comună\n|nume=Hudzivka\n|altitudine=163\n}}\n\n"
+                + intro + "\n\n{{Introducere așezare}}\n\n== Demografie ==\n"
+                + "|caption=Componența lingvistică a satului Hudzivka\n"
+                + "majoritatea populației satului Hudzivka era vorbitoare\n",
+                UkraineSettlementsUpdater.convertSingleVillageCommuneArticle(
+                        article, intro, "Hudzivka", "Hudzivka"));
+    }
+
+    @Test
+    void removesTipAsezareFromInfobox() {
+        assertEquals("{{Infocaseta Așezare\n|nume=X\n}}\n'''X''' este un sat.",
+                UkraineSettlementsUpdater.normalizeInfobox(
+                        "{{Infocaseta Așezare\n|tip_asezare = [[Sat|Sat]]\n|nume=X\n}}\n"
+                                + "'''X''' este un sat."));
+        assertEquals("{{Infocaseta Așezare|nume=X}}",
+                UkraineSettlementsUpdater.normalizeInfobox(
+                        "{{Infocaseta Așezare|tip_asezare=Sat|nume=X}}"));
+    }
+
+    @Test
+    void movesInfoboxBeforeTheLead() {
+        assertEquals("{{Ciot}}\n{{Infocaseta Așezare\n|nume=X\n}}\n'''X''' este un sat.\n\n== Note ==",
+                UkraineSettlementsUpdater.normalizeInfobox(
+                        "{{Ciot}}\n'''X''' este un sat.\n{{Infocaseta Așezare\n|tip_asezare=Sat\n"
+                                + "|nume=X\n}}\n\n== Note =="));
+    }
+
+    @Test
     void replacesBoldLeadNameOfAlreadyRenamedArticle() {
         assertEquals("'''Mejârici''' (în {{uk|Межиріч}}) a fost o comună",
                 UkraineSettlementsUpdater.replaceLeadBoldName(

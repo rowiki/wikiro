@@ -124,6 +124,20 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     /** Old raions and old communes are named after their capital/eponym as named in January 2014. */
     static final long HISTORICAL_NAME_REFERENCE_YEAR = 2014;
 
+    private static final String COMMUNE_CATEGORY_PATTERN = "Categorie:Comune din regiunea %s";
+
+    /** Ending of the lead of an article about a commune made up of a single village */
+    static final Pattern SINGLE_VILLAGE_COMMUNE_PATTERN = Pattern.compile(
+            "form(?:at|ată)\\s+(?:numai|doar|exclusiv)\\s+din\\s+satul\\s+de\\s+re[șş]edin[țţ]ă\\.?");
+
+    /** Infobox parameters that only make sense for a commune */
+    private static final Pattern COMMUNE_INFOBOX_PARAM_PATTERN = Pattern.compile(
+            "(?m)^\\s*\\|\\s*(?:resedinta|reședința|componenta_stil|componenta|p\\d+)\\s*=.*(?:\\r?\\n)?");
+
+    /** The tip_asezare infobox parameter, whose value may contain links or templates */
+    private static final Pattern INFOBOX_TIP_ASEZARE_PATTERN = Pattern.compile(
+            "\\|[ \\t]*tip_asezare[ \\t]*=(?:\\[\\[[^\\]]*\\]\\]|\\{\\{[^{}]*\\}\\}|[^|}\\[{])*");
+
     private static final Pattern LEAD_BOLD_NAME_PATTERN = Pattern.compile("'''([^']+)'''");
     private static final Pattern OLD_COMMUNE_TITLE_PATTERN =
             Pattern.compile("^(Comuna\\s+)([^,]+?)(\\s*(?:,.*)?)$");
@@ -289,6 +303,14 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                         }
                     }
                 }
+                for (String commune : findSingleVillageCommuneArticles(regionName)) {
+                    try {
+                        processSettlement(commune, regionName, "un sat");
+                    } catch (IOException e) {
+                        System.err.println("Could not process single-village commune " + commune + ": " + e);
+                    }
+                    processedCount++;
+                }
                 processOldCommunes(regionName);
                 processOldRaions(regionName);
                 processMissingSettlements(regionName);
@@ -408,9 +430,18 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         String pageText = defaultString(texts != null && !texts.isEmpty() ? texts.get(0) : null);
         String intro = extractIntro(pageText);
 
-        String oldCommuneLink = extractMatch(OLD_COMMUNE_LINK_PATTERN, intro);
-        String oldRaionLink = extractMatch(OLD_RAION_LINK_PATTERN, intro);
-        boolean wasOldResidence = RESIDENCE_PATTERN.matcher(intro).find();
+        boolean singleVillageCommune = SINGLE_VILLAGE_COMMUNE_PATTERN.matcher(intro).find();
+        if (singleVillageCommune && (wdEntity == null
+                || classifySettlement(wdEntity) != SettlementType.VILLAGE)) {
+            textChangesReport.println("SKIPPED " + pageName
+                    + ": single-village commune article not linked to a village item");
+            return;
+        }
+        String oldCommuneLink = singleVillageCommune ? null
+                : extractMatch(OLD_COMMUNE_LINK_PATTERN, intro);
+        String oldRaionLink = extractMatch(OLD_RAION_LINK_PATTERN, singleVillageCommune
+                ? intro.substring(Math.max(0, intro.indexOf("'''"))) : intro);
+        boolean wasOldResidence = !singleVillageCommune && RESIDENCE_PATTERN.matcher(intro).find();
         registerOldCommune(oldCommuneLink, oldRaionLink, wdEntity, hromadaEntity, hromadaName,
                 pageName);
         try {
@@ -425,10 +456,21 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         // Compose the new intro
         String newIntro = composeNewIntro(
                 settlementName, settlementType, hromadaQid, hromadaName,
-                raionQid, raionName, regionName, oldCommuneLink, oldRaionLink, wasOldResidence,
+                raionQid, raionName, regionName, oldCommuneLink,
+                singleVillageCommune ? null : oldRaionLink, wasOldResidence,
                 oldNames);
 
-        String newArticleText = replaceInitialAdministrativePhrase(pageText, newIntro);
+        String normalizedPageText = normalizeInfobox(pageText);
+        String newArticleText;
+        if (singleVillageCommune) {
+            newIntro += singleVillageCommuneHistory(wdEntity, oldRaionLink);
+            newArticleText = convertSingleVillageCommuneArticle(normalizedPageText, newIntro,
+                    leadBoldName(intro), settlementName);
+            newArticleText = convertCommuneCategories(newArticleText,
+                    leadBoldName(intro), settlementName);
+        } else {
+            newArticleText = replaceInitialAdministrativePhrase(normalizedPageText, newIntro);
+        }
 
         System.out.println("=== " + pageName + " ===");
         System.out.println(newArticleText);
@@ -439,13 +481,133 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         textChangesReport.println();
 
         if (!newArticleText.equals(pageText)) {
-            applyArticleChange(pageName, newArticleText,
-                    "Actualizare introducere și structură administrativă");
+            applyArticleChange(pageName, newArticleText, singleVillageCommune
+                    ? "Transformare din articol despre comună în articol despre sat"
+                    : "Actualizare introducere și structură administrativă");
         }
         if (proposedSettlementTitle != null) {
             applyArticleMove(pageName, proposedSettlementTitle,
                     "Actualizare denumire");
         }
+    }
+
+    /**
+     * Articles from the region's commune category whose lead says the commune consisted only
+     * of its residence village; after the reform they must be about the village alone.
+     */
+    private List<String> findSingleVillageCommuneArticles(String regionName) {
+        String category = String.format(COMMUNE_CATEGORY_PATTERN, regionName);
+        List<String> result = new ArrayList<>();
+        try {
+            List<String> communes = wiki.getCategoryMembers(category, Wiki.MAIN_NAMESPACE);
+            if (communes.isEmpty()) {
+                return result;
+            }
+            List<String> texts = wiki.getPageText(communes);
+            for (int index = 0; index < communes.size(); index++) {
+                String text = texts != null && index < texts.size() ? texts.get(index) : null;
+                if (text != null
+                        && SINGLE_VILLAGE_COMMUNE_PATTERN.matcher(extractIntro(text)).find()) {
+                    result.add(communes.get(index));
+                }
+            }
+        } catch (IOException e) {
+            System.err.println("Could not get single-village communes of " + category + ": " + e);
+        }
+        System.out.println("REGION " + regionName + ": " + result.size()
+                + " single-village commune articles");
+        return result;
+    }
+
+    private static String singleVillageCommuneHistory(Entity village, String oldRaionLink) {
+        Long year = firstQualifierYear(village.getBestClaims(P131), P580);
+        StringBuilder history = new StringBuilder(" Până în ")
+                .append(year != null ? year : 2020L)
+                .append(", a format singur o comună");
+        if (oldRaionLink != null) {
+            history.append(" în ").append(oldRaionLink);
+        }
+        return history.append('.').toString();
+    }
+
+    static String leadBoldName(String text) {
+        Matcher matcher = LEAD_BOLD_NAME_PATTERN.matcher(text);
+        return matcher.find() ? matcher.group(1).trim() : null;
+    }
+
+    /**
+     * Turns an article about a single-village commune into one about the village: new lead,
+     * village infobox type without the commune parameters, and "comuna/comunei X" turned
+     * into "satul/satului Y" in the rest of the text.
+     */
+    static String convertSingleVillageCommuneArticle(String pageText, String newIntro,
+            String oldName, String newName) {
+        int phraseStart = pageText.indexOf("'''");
+        Matcher leadEnd = SINGLE_VILLAGE_COMMUNE_PATTERN.matcher(pageText);
+        if (phraseStart < 0 || !leadEnd.find(phraseStart)) {
+            return pageText;
+        }
+        String infobox = pageText.substring(0, phraseStart);
+        int infoboxEnd = infoboxTemplateEnd(infobox);
+        if (infoboxEnd >= 0) {
+            String infoboxText = COMMUNE_INFOBOX_PARAM_PATTERN.matcher(
+                    infobox.substring(0, infoboxEnd)).replaceAll("");
+            infobox = infoboxText + infobox.substring(infoboxEnd);
+        }
+        String rest = pageText.substring(leadEnd.end());
+        if (oldName != null && newName != null) {
+            Matcher communeName = Pattern.compile("\\b([Cc])omun(a|ei)\\s+" + Pattern.quote(oldName)
+                    + "(?![\\p{L}])").matcher(rest);
+            StringBuilder converted = new StringBuilder();
+            while (communeName.find()) {
+                String article = "a".equals(communeName.group(2)) ? "atul" : "atului";
+                communeName.appendReplacement(converted, Matcher.quoteReplacement(
+                        ("C".equals(communeName.group(1)) ? "S" : "s") + article + " " + newName));
+            }
+            communeName.appendTail(converted);
+            rest = converted.toString();
+        }
+        return insertIntroductionTemplateAfterFirstParagraph(infobox + newIntro + rest,
+                infobox.length());
+    }
+
+    /**
+     * Replaces the commune categories with the village ones: the region and old raion
+     * categories become "Sate din ...", "Comune din Ucraina" is dropped.
+     */
+    private String convertCommuneCategories(String text, String oldName, String newName)
+            throws IOException {
+        String withoutCountry = text.replaceAll(
+                "\\r?\\n?\\[\\[Categorie:Comune din Ucraina(?:\\|[^\\]]*)?\\]\\]", "");
+        Matcher matcher = Pattern.compile(
+                "\\[\\[Categorie:Comune din (raionul|regiunea) ([^|\\]]+)((?:\\|[^\\]]*)?)\\]\\](\\r?\\n)?")
+                .matcher(withoutCountry);
+        StringBuilder converted = new StringBuilder();
+        while (matcher.find()) {
+            String villageCategory = null;
+            if ("regiunea".equals(matcher.group(1))) {
+                villageCategory = "Categorie:Sate din regiunea " + matcher.group(2);
+            } else {
+                List<String> candidates = new ArrayList<>(new LinkedHashSet<>(List.of(
+                        "Categorie:Sate din raionul " + matcher.group(2),
+                        "Categorie:Sate din raionul " + oldSpellingVariant(matcher.group(2)))));
+                boolean[] exists = wiki.exists(candidates);
+                for (int index = 0; index < candidates.size() && villageCategory == null; index++) {
+                    if (exists[index]) {
+                        villageCategory = candidates.get(index);
+                    }
+                }
+            }
+            String sortKey = matcher.group(3);
+            if (oldName != null && newName != null && sortKey.startsWith("|" + oldName)) {
+                sortKey = "|" + newName + sortKey.substring(oldName.length() + 1);
+            }
+            matcher.appendReplacement(converted, villageCategory == null ? ""
+                    : Matcher.quoteReplacement("[[" + villageCategory + sortKey + "]]"
+                            + (matcher.group(4) != null ? matcher.group(4) : "")));
+        }
+        matcher.appendTail(converted);
+        return converted.toString();
     }
 
     static String buildMissingSettlementsQuery(String regionQid) {
@@ -1013,11 +1175,38 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         return before + "\n\n" + INTRODUCERE_ASEZARE_TEMPLATE + "\n\n" + after;
     }
 
+    /**
+     * Removes the {@code tip_asezare} parameter from the settlement infobox and, when the
+     * infobox comes after the lead, moves it right before the lead.
+     */
+    static String normalizeInfobox(String text) {
+        int start = text.indexOf("{{Infocaseta Așezare");
+        int end = infoboxTemplateEnd(text);
+        if (start < 0 || end < 0) {
+            return text;
+        }
+        String infobox = INFOBOX_TIP_ASEZARE_PATTERN.matcher(text.substring(start, end)).replaceAll("");
+        int bold = text.indexOf("'''");
+        if (bold < 0 || bold > start) {
+            return text.substring(0, start) + infobox + text.substring(end);
+        }
+        int leadStart = text.lastIndexOf('\n', bold) + 1;
+        String between = text.substring(leadStart, start);
+        String after = text.substring(end);
+        String separator = between.substring(between.stripTrailing().length())
+                + after.substring(0, after.length() - after.stripLeading().length());
+        separator = separator.contains("\n\n") ? "\n\n" : separator.contains("\n") ? "\n" : "";
+        String remaining = after.stripLeading();
+        return text.substring(0, leadStart) + infobox + "\n" + between.stripTrailing()
+                + (remaining.isEmpty() ? "\n" : separator + remaining);
+    }
+
     static String normalizeExistingArticleLead(String existingText, String generatedText) {
         String generatedLead = generatedLeadBlock(generatedText);
         if (generatedLead == null) {
             return existingText;
         }
+        existingText = normalizeInfobox(existingText);
         String withoutIntroductionTemplate =
                 existingText.replace(INTRODUCERE_ASEZARE_TEMPLATE, "");
         int infoboxEnd = infoboxTemplateEnd(withoutIntroductionTemplate);
@@ -1698,11 +1887,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         }
         newIntro = replaceLeadBoldName(newIntro != null ? newIntro : intro,
                 newName != null ? newName : oldName);
-        if (newIntro.equals(intro)) {
+        String rest = extractRest(pageText);
+        String newArticleText = normalizeInfobox(newIntro.equals(intro) ? pageText
+                : newIntro + (rest.isEmpty() ? "" : "\n" + rest));
+        if (newArticleText.equals(pageText)) {
             oldCommunesReport.println("UNCHANGED " + title);
         } else {
-            String rest = extractRest(pageText);
-            String newArticleText = newIntro + (rest.isEmpty() ? "" : "\n" + rest);
             applyArticleChange(
                     title,
                     newArticleText,
@@ -2668,11 +2858,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         }
         newIntro = replaceLeadBoldName(newIntro != null ? newIntro : intro,
                 newName != null ? newName : historicalRaionNameFromTitle(articleTitle));
-        if (newIntro.equals(intro)) {
+        String rest = extractRest(pageText);
+        String newArticleText = normalizeInfobox(newIntro.equals(intro) ? pageText
+                : newIntro + (rest.isEmpty() ? "" : "\n" + rest));
+        if (newArticleText.equals(pageText)) {
             oldRaionsReport.println("UNCHANGED " + articleTitle);
         } else {
-            String rest = extractRest(pageText);
-            String newArticleText = newIntro + (rest.isEmpty() ? "" : "\n" + rest);
             applyArticleChange(
                     articleTitle,
                     newArticleText,
