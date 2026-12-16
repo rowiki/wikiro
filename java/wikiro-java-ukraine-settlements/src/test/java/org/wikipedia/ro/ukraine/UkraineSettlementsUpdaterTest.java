@@ -591,6 +591,58 @@ class UkraineSettlementsUpdaterTest {
     }
 
     @Test
+    void romanianLabelIsOnlyProposedInDryRun() throws Exception {
+        Wikibase wikidata = mock(Wikibase.class);
+        TestableUpdater updater = new TestableUpdater();
+        updater.setServices(mock(Wiki.class), wikidata);
+        java.io.StringWriter report = new java.io.StringWriter();
+        updater.setWikidataLabelsReport(new java.io.PrintWriter(report, true));
+        Entity entity = new Entity("Q1");
+        entity.addLabel("ro", "Velîkîi Hutir");
+        System.clearProperty("ukraine.updater.applyChanges");
+
+        updater.updateRomanianLabel(entity, "Velâkâi Hutir");
+
+        verifyNoInteractions(wikidata);
+        assertEquals("PROPOSED Q1: Velîkîi Hutir --> Velâkâi Hutir", report.toString().trim());
+    }
+
+    @Test
+    void romanianLabelUpdateKeepsOldLabelAsAlias() throws Exception {
+        Wikibase wikidata = mock(Wikibase.class);
+        TestableUpdater updater = new TestableUpdater();
+        updater.setServices(mock(Wiki.class), wikidata);
+        updater.setWikidataLabelsReport(new java.io.PrintWriter(java.io.Writer.nullWriter()));
+        updater.markWikidataLoggedIn();
+        Entity entity = new Entity("Q1");
+        entity.addLabel("ro", "Velîkîi Hutir");
+        System.setProperty("ukraine.updater.applyChanges", "true");
+        try {
+            updater.updateRomanianLabel(entity, "Velâkâi Hutir");
+            updater.updateRomanianLabel(entity, "Velîkîi Hutir");
+        } finally {
+            System.clearProperty("ukraine.updater.applyChanges");
+        }
+
+        Entity unlabelled = new Entity("Q2");
+        System.setProperty("ukraine.updater.applyChanges", "true");
+        try {
+            updater.updateRomanianLabel(unlabelled, "Zdobutok");
+        } finally {
+            System.clearProperty("ukraine.updater.applyChanges");
+        }
+        verify(wikidata).setLabel("Q2", "ro", "Zdobutok");
+        verify(wikidata, never()).addAliases(
+                org.mockito.ArgumentMatchers.eq("Q2"), org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any());
+
+        org.mockito.InOrder order = org.mockito.Mockito.inOrder(wikidata);
+        order.verify(wikidata).addAliases("Q1", "ro", List.of("Velîkîi Hutir"));
+        order.verify(wikidata).setLabel("Q1", "ro", "Velâkâi Hutir");
+        org.mockito.Mockito.verifyNoMoreInteractions(wikidata);
+    }
+
+    @Test
     void classifiesRuralSettlementsAsHamlets() {
         Entity rural = new Entity("Q1");
         addItemClaim(rural, "P31", "Q121366249");
@@ -857,6 +909,20 @@ class UkraineSettlementsUpdaterTest {
 
         private void setTransliterationService(IcuTransliterationService service) {
             this.transliterationService = service;
+        }
+
+        private void setWikidataLabelsReport(java.io.PrintWriter report) throws Exception {
+            java.lang.reflect.Field field =
+                    UkraineSettlementsUpdater.class.getDeclaredField("wikidataLabelsReport");
+            field.setAccessible(true);
+            field.set(this, report);
+        }
+
+        private void markWikidataLoggedIn() throws Exception {
+            java.lang.reflect.Field field =
+                    UkraineSettlementsUpdater.class.getDeclaredField("wikidataLoggedIn");
+            field.setAccessible(true);
+            field.set(this, true);
         }
 
         private void setUkwiki(Wiki ukWiki) {

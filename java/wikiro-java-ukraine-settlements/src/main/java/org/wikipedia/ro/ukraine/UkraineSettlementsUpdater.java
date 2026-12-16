@@ -58,6 +58,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private static final String UKRAINE_REGIONS_CATEGORY = "Categorie:Regiuni ale Ucrainei";
     private static final String REGION_FILTER_PROPERTY = "ukraine.updater.region";
     private static final String APPLY_CHANGES_PROPERTY = "ukraine.updater.applyChanges";
+    private static final String FORCE_LOGIN_PROPERTY = "ukraine.updater.forceLogin";
 
     private static final String REGION_CATEGORY_PREFIX = "Categorie:Regiunea ";
     private static final String[] SETTLEMENT_CATEGORY_PATTERNS = {
@@ -204,7 +205,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             "https://ro.wikipedia.org/w/index.php?title=Modul:Transliteration/langdata&action=raw";
 
     private static final int MEMORY_LOG_INTERVAL = 50;
-    private static final int API_MAX_LAG_SECONDS = 25;
+    private static final int API_MAX_LAG_SECONDS = 60;
     private static final String ROMANIAN_COLLATION_RULES =
             "<  0 < 1 < 2 < 3 < 4 < 5 < 6 < 7 < 8 < 9 "
             + "< a, A < ă, Ă < â, Â‚ < b, B < c, C < d, D < e, E < f, F < g, G < h, H < i, I"
@@ -226,6 +227,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private PrintWriter newRaionsReport;
     private PrintWriter textChangesReport;
     private PrintWriter missingSettlementsReport;
+    private PrintWriter wikidataLabelsReport;
     private final Set<String> loggedRaionMismatches = new LinkedHashSet<>();
     private final Set<String> checkedHamletCategories = new LinkedHashSet<>();
     private final Set<String> loggedRaionInteriorCircumflex = new LinkedHashSet<>();
@@ -242,11 +244,18 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         wiki = Wiki.newSession("ro.wikipedia.org");
         dwiki = new Wikibase();
         wikidataCache = new WikidataEntitiesCache(dwiki);
-        if (shouldApplyChanges()) {
+        if (shouldLogin()) {
             wikiCreds = identifyCredentials("rowiki");
             wiki.login(wikiCreds.username, wikiCreds.password);
         }
         wikipediaSetup();
+        if (shouldForceLogin()) {
+            try {
+                loginToWikidata();
+            } catch (WikibaseException e) {
+                throw new IOException("Could not log in to Wikidata", e);
+            }
+        }
     }
 
     private void wikipediaSetup() {
@@ -254,7 +263,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         dwiki.setMarkBot(true);
         wiki.setMaxLag(API_MAX_LAG_SECONDS);
         dwiki.setMaxLag(API_MAX_LAG_SECONDS);
-        wiki.setAssertionMode(shouldApplyChanges() ? Wiki.ASSERT_USER : Wiki.ASSERT_NONE);
+        wiki.setAssertionMode(shouldLogin() ? Wiki.ASSERT_USER : Wiki.ASSERT_NONE);
         dwiki.setAssertionMode(Wiki.ASSERT_NONE);
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
@@ -268,6 +277,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     protected void execute() throws IOException, WikibaseException, LoginException {
         transliterationService = IcuTransliterationService.fromLuaUrl(TRANSLIT_MODULE_URL);
         ukWiki = Wiki.newSession("uk.wikipedia.org");
+        ukWiki.setMaxLag(API_MAX_LAG_SECONDS);
 
         renamingsReport = new PrintWriter(new FileWriter("report-renamings.txt"), true);
         adminLinksReport = new PrintWriter(new FileWriter("report-admin-links.txt"), true);
@@ -281,9 +291,11 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         textChangesReport = new PrintWriter(new FileWriter("report-text-changes.txt"), true);
         missingSettlementsReport = new PrintWriter(
                 new FileWriter("report-missing-settlements.txt"), true);
+        wikidataLabelsReport = new PrintWriter(new FileWriter("report-wikidata-labels.txt"), true);
         System.out.println(shouldApplyChanges()
                 ? "Mode: APPLY CHANGES"
-                : "Mode: LOG ONLY (use -D" + APPLY_CHANGES_PROPERTY + "=true to apply edits)");
+                : "Mode: LOG ONLY (use -D" + APPLY_CHANGES_PROPERTY + "=true to apply edits)"
+                        + (shouldForceLogin() ? ", logged in" : ""));
         oldRaionsReport.println("RUN STARTED: " + java.time.Instant.now());
         oldCommunesReport.println("RUN STARTED: " + java.time.Instant.now());
 
@@ -452,6 +464,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 }
                 renamingsReport.println(renamingLine);
             }
+            updateRomanianLabel(wdEntity, settlementName);
         }
 
         // --- Admin links report ---
@@ -842,7 +855,44 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                         + " -> " + title + ": " + e.getMessage());
             }
         }
+        updateRomanianLabel(entity, name);
         registerNewHromada(hromada, raion, raionName, entity, name, regionName);
+    }
+
+    /**
+     * Sets the Romanian Wikidata label to the new name and keeps the previous label as an alias.
+     * Nothing is written to Wikidata unless changes are explicitly applied.
+     */
+    void updateRomanianLabel(Entity entity, String newLabel) {
+        if (entity == null || trimToNull(newLabel) == null) {
+            return;
+        }
+        String oldLabel = trimToNull(entity.getLabels().get("ro"));
+        if (newLabel.equals(oldLabel)) {
+            return;
+        }
+        String line = entity.getId() + ": " + (oldLabel != null ? oldLabel : "(no label)")
+                + " --> " + newLabel;
+        if (!shouldApplyChanges()) {
+            wikidataLabelsReport.println("PROPOSED " + line);
+            return;
+        }
+        try {
+            if (!wikidataLoggedIn) {
+                loginToWikidata();
+            }
+            // Alias first, so that a failure in between never loses the old label.
+            if (oldLabel != null) {
+                dwiki.addAliases(entity.getId(), "ro", List.of(oldLabel));
+            }
+            dwiki.setLabel(entity.getId(), "ro", newLabel);
+            if (wikidataCache != null) {
+                wikidataCache.invalidate(entity.getId());
+            }
+            wikidataLabelsReport.println("UPDATED " + line);
+        } catch (IOException | WikibaseException e) {
+            wikidataLabelsReport.println("FAILED " + line + ": " + e.getMessage());
+        }
     }
 
     static String toHamletCategories(String text) {
@@ -3087,6 +3137,14 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
     private static boolean shouldApplyChanges() {
         return Boolean.parseBoolean(System.getProperty(APPLY_CHANGES_PROPERTY, "false"));
+    }
+
+    private static boolean shouldForceLogin() {
+        return Boolean.parseBoolean(System.getProperty(FORCE_LOGIN_PROPERTY, "false"));
+    }
+
+    private static boolean shouldLogin() {
+        return shouldApplyChanges() || shouldForceLogin();
     }
 
     private String findHistoricalRaionArticle(String linkedTitle) throws IOException, WikibaseException {
