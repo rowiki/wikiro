@@ -514,7 +514,9 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         String normalizedPageText = normalizeInfobox(pageText);
         String newArticleText;
         if (singleVillageCommune) {
-            newIntro += singleVillageCommuneHistory(wdEntity, oldRaionLink);
+            if (!FORMER_SINGLE_VILLAGE_COMMUNE_PATTERN.matcher(pageText).find()) {
+                newIntro += singleVillageCommuneHistory(wdEntity, oldRaionLink);
+            }
             newArticleText = convertSingleVillageCommuneArticle(normalizedPageText, newIntro,
                     leadBoldName(intro), settlementName);
             newArticleText = convertCommuneCategories(newArticleText,
@@ -573,6 +575,10 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 + " single-village commune articles");
         return result;
     }
+
+    private static final Pattern FORMER_SINGLE_VILLAGE_COMMUNE_PATTERN = Pattern.compile(
+            "Până în \\d{4},? a (?:format|constituit|fost)\\s+(?:singur\\s+o|o\\s+singur[ăa])\\s+comun",
+            Pattern.CASE_INSENSITIVE);
 
     private static String singleVillageCommuneHistory(Entity village, String oldRaionLink) {
         Long year = firstQualifierYear(village.getBestClaims(P131), P580);
@@ -1309,6 +1315,10 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         return sb.toString();
     }
 
+    /** A "Până în 2017, a făcut parte din ..." / "a fost reședința ..." sentence at the start of the text. */
+    private static final Pattern HISTORY_SENTENCE_PATTERN = Pattern.compile(
+            "^[ \\t]*Până în \\d{4}, a (?:făcut parte din|fost reședința) [^\\n]*?\\.(?=\\s|$)");
+
     static String replaceInitialAdministrativePhrase(String pageText, String newPhrase) {
         int phraseStart = pageText.indexOf("'''");
         if (phraseStart < 0) {
@@ -1319,6 +1329,9 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             return pageText;
         }
         String followingText = pageText.substring(countryEnd + "[[Ucraina]].".length());
+        if (newPhrase.contains(" Până în ")) {
+            followingText = HISTORY_SENTENCE_PATTERN.matcher(followingText).replaceFirst("");
+        }
         String articleWithNewPhrase = pageText.substring(0, phraseStart) + newPhrase
                 + followingText;
         return insertIntroductionTemplateAfterFirstParagraph(articleWithNewPhrase, phraseStart);
@@ -2265,6 +2278,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private void processNewRaion(NewRaionData raion)
             throws IOException, WikibaseException {
         String title = "Raionul " + raion.name + ", " + raion.regionName;
+        updateNewRaionWikidata(raion);
         String articleText = buildNewRaionArticle(raion);
         Sitelink existingSitelink = raion.entity.getSitelinks().get("rowiki");
         if (existingSitelink != null) {
@@ -2305,6 +2319,35 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             newRaionsReport.println("CREATED " + title);
         } else {
             newRaionsReport.println("PROPOSED " + title);
+        }
+    }
+
+    /** Sets the Romanian Wikidata label and description of a new raion. */
+    private void updateNewRaionWikidata(NewRaionData raion) {
+        Entity entity = raion.entity;
+        updateRomanianLabel(entity, "raionul " + raion.name);
+        String description = "raion în regiunea " + raion.regionName + ", Ucraina, înființat în 2020";
+        String oldDescription = trimToNull(entity.getDescriptions().get("ro"));
+        if (description.equals(oldDescription)) {
+            return;
+        }
+        String line = entity.getId() + " description: "
+                + (oldDescription != null ? oldDescription : "(none)") + " --> " + description;
+        if (!shouldApplyChanges()) {
+            wikidataLabelsReport.println("PROPOSED " + line);
+            return;
+        }
+        try {
+            if (!wikidataLoggedIn) {
+                loginToWikidata();
+            }
+            dwiki.setDescription(entity.getId(), "ro", description);
+            if (wikidataCache != null) {
+                wikidataCache.invalidate(entity.getId());
+            }
+            wikidataLabelsReport.println("UPDATED " + line);
+        } catch (IOException | WikibaseException e) {
+            wikidataLabelsReport.println("FAILED " + line + ": " + e.getMessage());
         }
     }
 
@@ -3129,6 +3172,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             return;
         }
         try {
+            // The API refuses to overwrite a redirect that has more than one revision,
+            // so delete it first (requires the "delete" right).
+            if (wiki.exists(Collections.singletonList(destination))[0]
+                    && !resolveRedirect(destination).equals(destination)) {
+                wiki.delete(destination, "Pentru a face loc mutării paginii [[" + source + "]]", false);
+            }
             wiki.move(source, destination, summary);
         } catch (LoginException e) {
             throw new IOException("Could not move " + source + " to " + destination, e);
