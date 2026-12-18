@@ -13,8 +13,8 @@ import java.lang.management.MemoryUsage;
 import java.text.ParseException;
 import java.text.RuleBasedCollator;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -161,6 +161,10 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     /** Infobox parameters that only make sense for a commune */
     private static final Pattern COMMUNE_INFOBOX_PARAM_PATTERN = Pattern.compile(
             "(?m)^\\s*\\|\\s*(?:resedinta|reședința|componenta_stil|componenta|p\\d+)\\s*=.*(?:\\r?\\n)?");
+
+    /** The nume infobox parameter (the name comes from Wikidata), not nume_nativ etc. */
+    private static final Pattern INFOBOX_NUME_PATTERN = Pattern.compile(
+            "\\|[ \\t]*nume[ \\t]*=(?:\\[\\[[^\\]]*\\]\\]|\\{\\{[^{}]*\\}\\}|[^|}\\[{])*");
 
     /** The tip_asezare infobox parameter, whose value may contain links or templates */
     private static final Pattern INFOBOX_TIP_ASEZARE_PATTERN = Pattern.compile(
@@ -428,6 +432,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         // Areas with Romanian names keep their pre-existing Romanian name/title;
         // elsewhere the settlement is (re)named after a transliteration of its Ukrainian name.
         boolean useExistingRoName = prefersRomanianNames(regionName, raionEntity);
+        boolean labelUpdated = false;
         String settlementName = resolveSettlementName(pageName, wdEntity, useExistingRoName);
         String oldNames = buildOldNamesParameters(wdEntity);
         if (oldNames != null) {
@@ -464,7 +469,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 }
                 renamingsReport.println(renamingLine);
             }
-            updateRomanianLabel(wdEntity, settlementName);
+            labelUpdated = updateRomanianLabel(wdEntity, settlementName);
         }
 
         // --- Admin links report ---
@@ -504,14 +509,19 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         registerNewHromada(hromadaEntity, raionEntity, raionName, wdEntity,
                 settlementName, regionName);
 
+        // An already converted single-village commune article: the old raion link belongs to the
+        // "a format singur o comună" sentence, not to a 2017 membership sentence.
+        boolean alreadyConverted = !singleVillageCommune
+                && FORMER_SINGLE_VILLAGE_COMMUNE_PATTERN.matcher(intro).find();
+
         // Compose the new intro
         String newIntro = composeNewIntro(
                 settlementName, settlementType, hromadaQid, hromadaName,
                 raionQid, raionName, regionName, oldCommuneLink,
-                singleVillageCommune ? null : oldRaionLink, wasOldResidence,
+                singleVillageCommune || alreadyConverted ? null : oldRaionLink, wasOldResidence,
                 oldNames);
 
-        String normalizedPageText = normalizeInfobox(pageText);
+        String normalizedPageText = normalizeInfobox(pageText, labelUpdated);
         String newArticleText;
         if (singleVillageCommune) {
             if (!FORMER_SINGLE_VILLAGE_COMMUNE_PATTERN.matcher(pageText).find()) {
@@ -869,19 +879,19 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
      * Sets the Romanian Wikidata label to the new name and keeps the previous label as an alias.
      * Nothing is written to Wikidata unless changes are explicitly applied.
      */
-    void updateRomanianLabel(Entity entity, String newLabel) {
+    boolean updateRomanianLabel(Entity entity, String newLabel) {
         if (entity == null || trimToNull(newLabel) == null) {
-            return;
+            return false;
         }
         String oldLabel = trimToNull(entity.getLabels().get("ro"));
         if (newLabel.equals(oldLabel)) {
-            return;
+            return true;
         }
         String line = entity.getId() + ": " + (oldLabel != null ? oldLabel : "(no label)")
                 + " --> " + newLabel;
         if (!shouldApplyChanges()) {
             wikidataLabelsReport.println("PROPOSED " + line);
-            return;
+            return false;
         }
         try {
             if (!wikidataLoggedIn) {
@@ -896,8 +906,10 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 wikidataCache.invalidate(entity.getId());
             }
             wikidataLabelsReport.println("UPDATED " + line);
+            return true;
         } catch (IOException | WikibaseException e) {
             wikidataLabelsReport.println("FAILED " + line + ": " + e.getMessage());
+            return false;
         }
     }
 
@@ -1360,16 +1372,24 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     }
 
     /**
-     * Removes the {@code tip_asezare} parameter from the settlement infobox and, when the
+     * Removes the {@code tip_asezare} and {@code nume} parameters from the settlement infobox and, when the
      * infobox comes after the lead, moves it right before the lead.
      */
     static String normalizeInfobox(String text) {
+        return normalizeInfobox(text, false);
+    }
+
+    /** As {@link #normalizeInfobox(String)}; also drops {@code nume} when it is on Wikidata. */
+    static String normalizeInfobox(String text, boolean removeName) {
         int start = text.indexOf("{{Infocaseta Așezare");
         int end = infoboxTemplateEnd(text);
         if (start < 0 || end < 0) {
             return text;
         }
         String infobox = INFOBOX_TIP_ASEZARE_PATTERN.matcher(text.substring(start, end)).replaceAll("");
+        if (removeName) {
+            infobox = INFOBOX_NUME_PATTERN.matcher(infobox).replaceAll("");
+        }
         int bold = text.indexOf("'''");
         if (bold < 0 || bold > start) {
             return text.substring(0, start) + infobox + text.substring(end);
@@ -1386,11 +1406,16 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     }
 
     static String normalizeExistingArticleLead(String existingText, String generatedText) {
+        return normalizeExistingArticleLead(existingText, generatedText, false);
+    }
+
+    static String normalizeExistingArticleLead(String existingText, String generatedText,
+            boolean removeName) {
         String generatedLead = generatedLeadBlock(generatedText);
         if (generatedLead == null) {
             return existingText;
         }
-        existingText = normalizeInfobox(existingText);
+        existingText = normalizeInfobox(existingText, removeName);
         String withoutIntroductionTemplate =
                 existingText.replace(INTRODUCERE_ASEZARE_TEMPLATE, "");
         int infoboxEnd = infoboxTemplateEnd(withoutIntroductionTemplate);
@@ -1575,7 +1600,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     }
 
     private static String formatHistoricalName(String oldName) {
-        return "{{langx|uk|" + oldName + "}}, transliterat {{Transliterează|"
+        return "în {{langx|uk|" + oldName + "}}, transliterat {{Transliterează|"
                 + oldName + "|uk}}";
     }
 
@@ -2278,11 +2303,11 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private void processNewRaion(NewRaionData raion)
             throws IOException, WikibaseException {
         String title = "Raionul " + raion.name + ", " + raion.regionName;
-        updateNewRaionWikidata(raion);
+        boolean nameOnWikidata = updateNewRaionWikidata(raion);
         String articleText = buildNewRaionArticle(raion);
         Sitelink existingSitelink = raion.entity.getSitelinks().get("rowiki");
         if (existingSitelink != null) {
-            normalizeExistingNewRaion(existingSitelink.getPageName(), articleText, raion);
+            normalizeExistingNewRaion(existingSitelink.getPageName(), articleText, raion, nameOnWikidata);
             return;
         }
         String categoryTitle = "Categorie:Raioane din regiunea " + raion.regionName;
@@ -2323,19 +2348,19 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     }
 
     /** Sets the Romanian Wikidata label and description of a new raion. */
-    private void updateNewRaionWikidata(NewRaionData raion) {
+    private boolean updateNewRaionWikidata(NewRaionData raion) {
         Entity entity = raion.entity;
-        updateRomanianLabel(entity, "raionul " + raion.name);
+        boolean labelSet = updateRomanianLabel(entity, "raionul " + raion.name);
         String description = "raion în regiunea " + raion.regionName + ", Ucraina, înființat în 2020";
         String oldDescription = trimToNull(entity.getDescriptions().get("ro"));
         if (description.equals(oldDescription)) {
-            return;
+            return labelSet;
         }
         String line = entity.getId() + " description: "
                 + (oldDescription != null ? oldDescription : "(none)") + " --> " + description;
         if (!shouldApplyChanges()) {
             wikidataLabelsReport.println("PROPOSED " + line);
-            return;
+            return labelSet;
         }
         try {
             if (!wikidataLoggedIn) {
@@ -2349,17 +2374,19 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         } catch (IOException | WikibaseException e) {
             wikidataLabelsReport.println("FAILED " + line + ": " + e.getMessage());
         }
+        return labelSet;
     }
 
     private void normalizeExistingNewRaion(String title, String generatedArticleText,
-            NewRaionData raion) throws IOException {
+            NewRaionData raion, boolean nameOnWikidata) throws IOException {
         List<String> texts = wiki.getPageText(Collections.singletonList(title));
         String pageText = defaultString(texts != null && !texts.isEmpty() ? texts.get(0) : null);
         if (pageText.isEmpty()) {
             newRaionsReport.println("SKIPPED " + title + ": article has no text");
             return;
         }
-        String normalized = normalizeExistingArticleLead(pageText, generatedArticleText);
+        String normalized = normalizeExistingArticleLead(pageText, generatedArticleText,
+                nameOnWikidata);
         if (normalized.equals(pageText)) {
             newRaionsReport.println("UNCHANGED " + title + " [" + raion.entity.getId() + "]");
             return;

@@ -18,9 +18,9 @@ public class SlartibotContributionsLister extends AbstractExecutable {
 
     private static final String USERNAME = "Slartibot";
     private static final OffsetDateTime START =
-            OffsetDateTime.of(2026, 12, 18, 9, 30, 0, 0, ZoneOffset.UTC);
+            OffsetDateTime.of(2026, 12, 18, 13, 25, 0, 0, ZoneOffset.UTC);
     private static final OffsetDateTime END =
-            OffsetDateTime.of(2026, 12, 18, 9, 34, 0, 0, ZoneOffset.UTC);
+            OffsetDateTime.of(2026, 12, 18, 13, 33, 0, 0, ZoneOffset.UTC);
     private static final String UNDO_SUMMARY =
             "Anularea unor modificări eronate";
 

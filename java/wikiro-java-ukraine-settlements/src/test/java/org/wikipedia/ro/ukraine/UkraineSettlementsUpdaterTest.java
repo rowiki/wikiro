@@ -865,14 +865,18 @@ class UkraineSettlementsUpdaterTest {
     }
 
     @Test
-    void removesTipAsezareFromInfobox() {
-        assertEquals("{{Infocaseta Așezare\n|nume=X\n}}\n'''X''' este un sat.",
+    void removesTipAsezareAndNumeFromInfobox() {
+        assertEquals("{{Infocaseta Așezare\n|nume_nativ=Y\n}}\n'''X''' este un sat.",
                 UkraineSettlementsUpdater.normalizeInfobox(
-                        "{{Infocaseta Așezare\n|tip_asezare = [[Sat|Sat]]\n|nume=X\n}}\n"
-                                + "'''X''' este un sat."));
-        assertEquals("{{Infocaseta Așezare|nume=X}}",
+                        "{{Infocaseta Așezare\n|tip_asezare = [[Sat|Sat]]\n|nume=X\n|nume_nativ=Y\n}}\n"
+                                + "'''X''' este un sat.", true));
+        assertEquals("{{Infocaseta Așezare\n|nume=X\n|nume_nativ=Y\n}}\n'''X''' este un sat.",
                 UkraineSettlementsUpdater.normalizeInfobox(
-                        "{{Infocaseta Așezare|tip_asezare=Sat|nume=X}}"));
+                        "{{Infocaseta Așezare\n|tip_asezare = [[Sat|Sat]]\n|nume=X\n|nume_nativ=Y\n}}\n"
+                                + "'''X''' este un sat.", false));
+        assertEquals("{{Infocaseta Așezare}}",
+                UkraineSettlementsUpdater.normalizeInfobox(
+                        "{{Infocaseta Așezare|tip_asezare=Sat|nume=X}}", true));
     }
 
     @Test
