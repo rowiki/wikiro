@@ -166,6 +166,10 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private static final Pattern INFOBOX_NUME_PATTERN = Pattern.compile(
             "\\|[ \\t]*nume[ \\t]*=(?:\\[\\[[^\\]]*\\]\\]|\\{\\{[^{}]*\\}\\}|[^|}\\[{])*");
 
+    /** The nume_nativ infobox parameter: name, value and the whitespace before the next parameter */
+    private static final Pattern INFOBOX_NUME_NATIV_PATTERN = Pattern.compile(
+            "(\\|[ \\t]*nume_nativ[ \\t]*=)(?:\\[\\[[^\\]]*\\]\\]|\\{\\{[^{}]*\\}\\}|[^|}\\[{])*?(\\s*)(?=[|}])");
+
     /** The tip_asezare infobox parameter, whose value may contain links or templates */
     private static final Pattern INFOBOX_TIP_ASEZARE_PATTERN = Pattern.compile(
             "\\|[ \\t]*tip_asezare[ \\t]*=(?:\\[\\[[^\\]]*\\]\\]|\\{\\{[^{}]*\\}\\}|[^|}\\[{])*");
@@ -521,7 +525,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 singleVillageCommune || alreadyConverted ? null : oldRaionLink, wasOldResidence,
                 oldNames);
 
-        String normalizedPageText = normalizeInfobox(pageText, labelUpdated);
+        String normalizedPageText = setInfoboxNativeName(
+                normalizeInfobox(pageText, labelUpdated), ukrainianNativeName(wdEntity));
         String newArticleText;
         if (singleVillageCommune) {
             if (!FORMER_SINGLE_VILLAGE_COMMUNE_PATTERN.matcher(pageText).find()) {
@@ -1403,6 +1408,62 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         String remaining = after.stripLeading();
         return text.substring(0, leadStart) + infobox + "\n" + between.stripTrailing()
                 + (remaining.isEmpty() ? "\n" : separator + remaining);
+    }
+
+    /**
+     * Ukrainian native name of a settlement, not transliterated: the Ukrainian P1448 value if it is
+     * the only one or the preferred one, else the Ukrainian label, else the ukwiki title up to the
+     * first bracket or comma.
+     */
+    static String ukrainianNativeName(Entity entity) {
+        if (entity == null) {
+            return null;
+        }
+        List<Claim> ukrainianNames = Optional.ofNullable(entity.getClaims(P1448))
+                .orElse(Collections.emptySet()).stream()
+                .filter(claim -> claim.getRank() != Rank.DEPRECATED
+                        && claim.getValue() instanceof LanguageString name
+                        && "uk".equals(name.getLanguage())
+                        && trimToNull(name.getText()) != null)
+                .toList();
+        Optional<Claim> officialName = ukrainianNames.size() == 1
+                ? Optional.of(ukrainianNames.get(0))
+                : ukrainianNames.stream().filter(claim -> claim.getRank() == Rank.PREFERRED).findFirst();
+        if (officialName.isPresent()) {
+            return ((LanguageString) officialName.get().getValue()).getText().trim();
+        }
+        String label = trimToNull(entity.getLabels().get("uk"));
+        if (label != null) {
+            return label;
+        }
+        Sitelink ukSitelink = entity.getSitelinks().get("ukwiki");
+        return ukSitelink != null
+                ? trimToNull(ukSitelink.getPageName().replaceFirst("[(,].*$", ""))
+                : null;
+    }
+
+    /** Sets {@code nume_nativ} in the settlement infobox to {@code {{Nume nativ|uk|name}}}. */
+    static String setInfoboxNativeName(String text, String ukrainianName) {
+        int start = text.indexOf("{{Infocaseta Așezare");
+        int end = infoboxTemplateEnd(text);
+        if (ukrainianName == null || start < 0 || end < 0) {
+            return text;
+        }
+        String value = "{{Nume nativ|uk|" + ukrainianName + "}}";
+        String infobox = text.substring(start, end);
+        Matcher matcher = INFOBOX_NUME_NATIV_PATTERN.matcher(infobox);
+        if (matcher.find()) {
+            infobox = infobox.substring(0, matcher.start()) + matcher.group(1) + value
+                    + matcher.group(2) + infobox.substring(matcher.end());
+        } else if (Pattern.compile("\\|[ \\t]*nume_nativ[ \\t]*=").matcher(infobox).find()) {
+            return text;
+        } else {
+            int nameEnd = start + "{{Infocaseta Așezare".length();
+            String afterName = text.substring(nameEnd, end);
+            infobox = "{{Infocaseta Așezare\n|nume_nativ=" + value
+                    + (afterName.startsWith("}}") ? "\n" : "") + afterName;
+        }
+        return text.substring(0, start) + infobox + text.substring(end);
     }
 
     static String normalizeExistingArticleLead(String existingText, String generatedText) {

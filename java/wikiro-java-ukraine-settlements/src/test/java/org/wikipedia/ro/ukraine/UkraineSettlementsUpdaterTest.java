@@ -880,6 +880,52 @@ class UkraineSettlementsUpdaterTest {
     }
 
     @Test
+    void resolvesUkrainianNativeNameByPriority() {
+        Property officialName = new Property("P1448");
+        Entity single = new Entity("Q1");
+        Claim only = new Claim(officialName, new LanguageString("uk", "Аполянка"));
+        only.setRank(Rank.NORMAL);
+        single.addClaim(officialName, only);
+        single.addLabel("uk", "Мітка");
+        assertEquals("Аполянка", UkraineSettlementsUpdater.ukrainianNativeName(single));
+
+        Entity several = new Entity("Q2");
+        Claim normal = new Claim(officialName, new LanguageString("uk", "Стара"));
+        normal.setId("normal");
+        normal.setRank(Rank.NORMAL);
+        several.addClaim(officialName, normal);
+        Claim preferred = new Claim(officialName, new LanguageString("uk", "Нова"));
+        preferred.setId("preferred");
+        preferred.setRank(Rank.PREFERRED);
+        several.addClaim(officialName, preferred);
+        assertEquals("Нова", UkraineSettlementsUpdater.ukrainianNativeName(several));
+
+        Entity labelled = new Entity("Q3");
+        labelled.addLabel("uk", "Мітка");
+        labelled.addSitelink(new Sitelink("ukwiki", "Інша (село)"));
+        assertEquals("Мітка", UkraineSettlementsUpdater.ukrainianNativeName(labelled));
+
+        Entity sitelinked = new Entity("Q4");
+        sitelinked.addSitelink(new Sitelink("ukwiki", "Аполянка (Уманський район)"));
+        assertEquals("Аполянка", UkraineSettlementsUpdater.ukrainianNativeName(sitelinked));
+        Entity commaTitle = new Entity("Q5");
+        commaTitle.addSitelink(new Sitelink("ukwiki", "Іванівка, Черкаська область"));
+        assertEquals("Іванівка", UkraineSettlementsUpdater.ukrainianNativeName(commaTitle));
+    }
+
+    @Test
+    void setsNativeNameInInfobox() {
+        assertEquals("{{Infocaseta Așezare\n|nume_nativ={{Nume nativ|uk|Аполянка}}\n|populație=1\n}}",
+                UkraineSettlementsUpdater.setInfoboxNativeName(
+                        "{{Infocaseta Așezare\n|nume_nativ=Аполянка\n|populație=1\n}}", "Аполянка"));
+        assertEquals("{{Infocaseta Așezare\n|nume_nativ={{Nume nativ|uk|Аполянка}}\n|populație=1\n}}",
+                UkraineSettlementsUpdater.setInfoboxNativeName(
+                        "{{Infocaseta Așezare\n|populație=1\n}}", "Аполянка"));
+        assertEquals("{{Infocaseta Așezare\n|nume_nativ={{Nume nativ|uk|Аполянка}}\n}}",
+                UkraineSettlementsUpdater.setInfoboxNativeName("{{Infocaseta Așezare}}", "Аполянка"));
+    }
+
+    @Test
     void movesInfoboxBeforeTheLead() {
         assertEquals("{{Ciot}}\n{{Infocaseta Așezare\n|nume=X\n}}\n'''X''' este un sat.\n\n== Note ==",
                 UkraineSettlementsUpdater.normalizeInfobox(
