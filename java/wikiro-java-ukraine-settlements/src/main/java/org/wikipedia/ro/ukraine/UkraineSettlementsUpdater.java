@@ -408,9 +408,22 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         Entity wdEntity = null;
         Entity hromadaEntity = null;
         Entity raionEntity = null;
+        Entity singleVillageCommuneEntity = null;
 
         try {
             wdEntity = getWikidataEntityByArticle("rowiki", pageName);
+            Entity village = findSingleVillageOfLinkedCommune(pageName, wdEntity);
+            if (village != null) {
+                Sitelink villageSitelink = village.getSitelinks().get("rowiki");
+                if (villageSitelink != null) {
+                    textChangesReport.println("SKIPPED " + pageName + ": linked to commune item "
+                            + wdEntity.getId() + ", but village item " + village.getId()
+                            + " already has the article [[" + villageSitelink.getPageName() + "]]");
+                    return;
+                }
+                singleVillageCommuneEntity = wdEntity;
+                wdEntity = village;
+            }
             if (wdEntity != null) {
                 hromadaEntity = findHromada(wdEntity);
                 if (hromadaEntity == null) {
@@ -456,6 +469,22 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         String raionName = computeRaionName(raionEntity, regionName);
         String proposedSettlementTitle = null;
 
+        if (singleVillageCommuneEntity != null) {
+            relinkSingleVillageCommune(pageName, singleVillageCommuneEntity, wdEntity,
+                    settlementName, regionName);
+        }
+
+        // Description before label: the new, more specific description makes label collisions
+        // less likely; on collision, the hromada is added to the description.
+        String hromadaDescription = null;
+        if (wdEntity != null && !isOldCommuneItem(wdEntity)) {
+            hromadaDescription = hromadaName == null ? null
+                    : settlementDescription(settlementType, hromadaName, raionName, regionName);
+            updateRomanianDescription(wdEntity,
+                    settlementDescription(settlementType, null, raionName, regionName),
+                    hromadaDescription);
+        }
+
         // --- Renamings report ---
         if (!useExistingRoName) {
             boolean plainNamePreferred = "un oraș".equals(settlementType) || isUrbanTypeSettlement(wdEntity);
@@ -473,7 +502,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 }
                 renamingsReport.println(renamingLine);
             }
-            labelUpdated = updateRomanianLabel(wdEntity, settlementName);
+            labelUpdated = updateRomanianLabel(wdEntity, isOldCommuneItem(wdEntity)
+                    ? resolveOldCommuneLabel(wdEntity) : settlementName, hromadaDescription);
         }
 
         // --- Admin links report ---
@@ -561,6 +591,67 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             applyArticleMove(pageName, proposedSettlementTitle,
                     "Actualizare denumire");
         }
+    }
+
+    /**
+     * When a single-village commune article is linked to the commune item (and not to the village
+     * item), returns the village item (the commune's P36), or null otherwise.
+     */
+    private Entity findSingleVillageOfLinkedCommune(String pageName, Entity linked)
+            throws IOException, WikibaseException {
+        if (linked == null || classifySettlement(linked) != SettlementType.UNKNOWN
+                || !isOldCommuneItem(linked)) {
+            return null;
+        }
+        String intro = extractIntro(fetchPageText(pageName));
+        if (!SINGLE_VILLAGE_COMMUNE_PATTERN.matcher(intro).find()) {
+            return null;
+        }
+        Entity village = firstClaimedEntity(linked, P36);
+        return village != null && classifySettlement(village) == SettlementType.VILLAGE
+                ? village : null;
+    }
+
+    private String fetchPageText(String pageName) throws IOException {
+        List<String> texts = wiki.getPageText(Collections.singletonList(pageName));
+        return defaultString(texts != null && !texts.isEmpty() ? texts.get(0) : null);
+    }
+
+    /**
+     * Moves the rowiki sitelink of a single-village commune article from the commune item to the
+     * village item, and turns the commune item into a former commune with the village's label.
+     * The description is set before the label to avoid label/description collisions.
+     */
+    void relinkSingleVillageCommune(String pageName, Entity commune, Entity village,
+            String villageName, String regionName) throws IOException {
+        String line = "rowiki:" + pageName + " " + commune.getId() + " --> " + village.getId();
+        if (!shouldApplyChanges()) {
+            wikidataLabelsReport.println("PROPOSED SITELINK " + line);
+        } else {
+            try {
+                if (!wikidataLoggedIn) {
+                    loginToWikidata();
+                }
+                wikidataCache().setSitelink(commune.getId(), "rowiki", "");
+                wikidataCache().setSitelink(village.getId(), "rowiki", pageName);
+                wikidataLabelsReport.println("UPDATED SITELINK " + line);
+            } catch (IOException | WikibaseException e) {
+                wikidataLabelsReport.println("FAILED SITELINK " + line + ": " + e.getMessage());
+                return;
+            }
+        }
+        String intro = extractIntro(fetchPageText(pageName));
+        String oldRaionTitle = wikilinkTarget(extractMatch(OLD_RAION_LINK_PATTERN,
+                intro.substring(Math.max(0, intro.indexOf("'''")))));
+        if (oldRaionTitle == null) {
+            wikidataLabelsReport.println("SKIPPED " + commune.getId() + ": no old raion link in [["
+                    + pageName + "]]; description and label not set");
+            return;
+        }
+        updateRomanianDescription(commune, "fostă comună în raionul "
+                + historicalRaionNameFromTitle(oldRaionTitle) + ", regiunea " + regionName
+                + ", Ucraina");
+        updateRomanianLabel(commune, villageName);
     }
 
     /**
@@ -868,8 +959,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 if (!wikidataLoggedIn) {
                     loginToWikidata();
                 }
-                dwiki.setSitelink(entity.getId(), "rowiki", title);
-                wikidataCache.invalidate(entity.getId());
+                wikidataCache().setSitelink(entity.getId(), "rowiki", title);
                 missingSettlementsReport.println("LINKED " + entity.getId() + " -> " + title);
             } catch (IOException | WikibaseException e) {
                 missingSettlementsReport.println("SITELINK FAILED " + entity.getId()
@@ -885,6 +975,15 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
      * Nothing is written to Wikidata unless changes are explicitly applied.
      */
     boolean updateRomanianLabel(Entity entity, String newLabel) {
+        return updateRomanianLabel(entity, newLabel, null);
+    }
+
+    /**
+     * Like {@link #updateRomanianLabel(Entity, String)}; if the new label collides with another
+     * item having the same label and description, the description is first changed to
+     * {@code collisionDescription} and the label is set again.
+     */
+    boolean updateRomanianLabel(Entity entity, String newLabel, String collisionDescription) {
         if (entity == null || trimToNull(newLabel) == null) {
             return false;
         }
@@ -904,11 +1003,20 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             }
             // Alias first, so that a failure in between never loses the old label.
             if (oldLabel != null) {
-                dwiki.addAliases(entity.getId(), "ro", List.of(oldLabel));
+                wikidataCache().addAliases(entity.getId(), "ro", List.of(oldLabel));
             }
-            dwiki.setLabel(entity.getId(), "ro", newLabel);
-            if (wikidataCache != null) {
-                wikidataCache.invalidate(entity.getId());
+            try {
+                wikidataCache().setLabel(entity.getId(), "ro", newLabel);
+            } catch (WikibaseException e) {
+                if (!isLabelDescriptionCollision(e) || collisionDescription == null
+                        || collisionDescription.equals(entity.getDescriptions().get("ro"))) {
+                    throw e;
+                }
+                wikidataLabelsReport.println("COLLISION " + line + ": " + e.getMessage());
+                if (!updateRomanianDescription(entity, collisionDescription)) {
+                    throw e;
+                }
+                wikidataCache().setLabel(entity.getId(), "ro", newLabel);
             }
             wikidataLabelsReport.println("UPDATED " + line);
             return true;
@@ -1295,7 +1403,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
         // Hromada
         if (hromadaQid != null && hromadaName != null) {
-            sb.append("{{Ill-wd|").append(hromadaQid).append("|").append(hromadaName).append("}}");
+            sb.append("{{Ill-wd|").append(hromadaQid).append("|3=").append(hromadaName).append("}}");
         } else {
             sb.append("<!-- comunitate teritorială necunoscută -->");
         }
@@ -1303,7 +1411,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
         // New raion
         if (raionQid != null && raionName != null) {
-            sb.append("{{Ill-wd|").append(raionQid).append("|raionul ").append(raionName).append("}}");
+            sb.append("{{Ill-wd|").append(raionQid).append("|3=raionul ").append(raionName).append("}}");
         } else {
             sb.append("<!-- raion necunoscut -->");
         }
@@ -1583,6 +1691,34 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
      * the existing Romanian Wikidata label (i.e. the pre-2020-reform name) is kept;
      * elsewhere the Ukrainian label is transliterated instead, per the new naming convention.
      */
+    /** Ukrainian village/settlement/city council, i.e. a pre-2020 commune */
+    private static final Pattern UKRAINIAN_COUNCIL_SUFFIX_PATTERN =
+            Pattern.compile("(?iu)\\s+(?:сільська|селищна|міська)\\s+рада$");
+
+    static boolean isOldCommuneItem(Entity entity) {
+        String ukrainianLabel = entity != null ? trimToNull(entity.getLabels().get("uk")) : null;
+        return ukrainianLabel != null
+                && UKRAINIAN_COUNCIL_SUFFIX_PATTERN.matcher(ukrainianLabel).find();
+    }
+
+    /**
+     * Romanian label of an old commune: the name derived from its eponym or capital, else the
+     * transliterated Ukrainian label without the council type words.
+     */
+    String resolveOldCommuneLabel(Entity commune) {
+        String computed = computeHistoricalUnitName(commune, false);
+        if (computed != null) {
+            return computed;
+        }
+        String ukrainianLabel = trimToNull(commune.getLabels().get("uk"));
+        if (ukrainianLabel == null) {
+            return null;
+        }
+        String name = UKRAINIAN_COUNCIL_SUFFIX_PATTERN
+                .matcher(substringBefore(ukrainianLabel, ",").trim()).replaceFirst("");
+        return trimToNull(transliterationService.transliterate(name, "uk"));
+    }
+
     private String resolveSettlementName(String pageName, Entity wdEntity, boolean useExistingRoName) {
         String fallback = substringBefore(pageName, ",").trim();
         if (wdEntity == null) {
@@ -2410,32 +2546,85 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
     /** Sets the Romanian Wikidata label and description of a new raion. */
     private boolean updateNewRaionWikidata(NewRaionData raion) {
-        Entity entity = raion.entity;
-        boolean labelSet = updateRomanianLabel(entity, "raionul " + raion.name);
-        String description = "raion în regiunea " + raion.regionName + ", Ucraina, înființat în 2020";
+        updateRomanianDescription(raion.entity,
+                "raion în regiunea " + raion.regionName + ", Ucraina, înființat în 2020");
+        return updateRomanianLabel(raion.entity, "raionul " + raion.name);
+    }
+
+    /**
+     * Sets the Romanian Wikidata description; nothing is written unless changes are applied.
+     * Returns true if the description was written or was already equal.
+     */
+    boolean updateRomanianDescription(Entity entity, String description) {
+        return updateRomanianDescription(entity, description, null);
+    }
+
+    /**
+     * Like {@link #updateRomanianDescription(Entity, String)}, falling back to
+     * {@code collisionDescription} when another item already has the same label and description.
+     */
+    boolean updateRomanianDescription(Entity entity, String description,
+            String collisionDescription) {
+        if (entity == null || trimToNull(description) == null) {
+            return false;
+        }
         String oldDescription = trimToNull(entity.getDescriptions().get("ro"));
         if (description.equals(oldDescription)) {
-            return labelSet;
+            return true;
         }
         String line = entity.getId() + " description: "
                 + (oldDescription != null ? oldDescription : "(none)") + " --> " + description;
         if (!shouldApplyChanges()) {
             wikidataLabelsReport.println("PROPOSED " + line);
-            return labelSet;
+            return false;
         }
         try {
             if (!wikidataLoggedIn) {
                 loginToWikidata();
             }
-            dwiki.setDescription(entity.getId(), "ro", description);
-            if (wikidataCache != null) {
-                wikidataCache.invalidate(entity.getId());
-            }
+            wikidataCache().setDescription(entity.getId(), "ro", description);
+            entity.addDescription("ro", description);
             wikidataLabelsReport.println("UPDATED " + line);
+            return true;
         } catch (IOException | WikibaseException e) {
+            if (e instanceof WikibaseException && isLabelDescriptionCollision(e)
+                    && collisionDescription != null && !collisionDescription.equals(description)) {
+                wikidataLabelsReport.println("COLLISION " + line + ": " + e.getMessage());
+                return updateRomanianDescription(entity, collisionDescription, null);
+            }
             wikidataLabelsReport.println("FAILED " + line + ": " + e.getMessage());
+            return false;
         }
-        return labelSet;
+    }
+
+    /** Wikidata refuses two items with the same label and description in a language. */
+    static boolean isLabelDescriptionCollision(Exception e) {
+        String message = e.getMessage();
+        return message != null && message.contains("already has label")
+                && message.contains("same description");
+    }
+
+    /**
+     * Romanian description of a settlement item, e.g. "sat în raionul Uman, regiunea Cerkasî,
+     * Ucraina"; with a hromada: "sat în comunitatea teritorială rurală Babanka, raionul Uman, …".
+     * Returns null when the raion (or the requested hromada) is unknown.
+     */
+    static String settlementDescription(String settlementType, String hromadaName,
+            String raionName, String regionName) {
+        if (trimToNull(settlementType) == null || trimToNull(raionName) == null
+                || trimToNull(regionName) == null) {
+            return null;
+        }
+        String type = settlementType.replaceFirst("^(un|o) ", "");
+        StringBuilder description = new StringBuilder(type).append(" în ");
+        if (hromadaName != null) {
+            if (trimToNull(hromadaName) == null) {
+                return null;
+            }
+            description.append(hromadaName).append(", ");
+        }
+        return description.append("raionul ").append(raionName)
+                .append(", regiunea ").append(regionName).append(", Ucraina").toString();
     }
 
     private void normalizeExistingNewRaion(String title, String generatedArticleText,
@@ -2823,6 +3012,9 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 return;
             }
             String articleTitle = "Comunitatea teritorială " + hromadaName + ", " + hromada.raionName;
+            updateRomanianDescription(hromada.entity, "comunitate teritorială în raionul "
+                    + hromada.raionName + ", regiunea " + hromada.regionName + ", Ucraina");
+            updateRomanianLabel(hromada.entity, hromadaName);
             collectHromadaSettlements(hromada);
             String articleText = buildNewHromadaArticle(hromada, hromadaName);
             if (wiki.exists(Collections.singletonList(articleTitle))[0]) {
@@ -3924,6 +4116,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         if (wikidataCache == null) {
             wikidataCache = new WikidataEntitiesCache(dwiki);
         }
+    }
+
+    /** All Wikidata reads and writes go through the cache, which keeps itself up to date. */
+    private WikidataEntitiesCache wikidataCache() {
+        ensureWikidataCache();
+        return wikidataCache;
     }
 
     private static boolean isAuthenticationRequired(Throwable throwable) {

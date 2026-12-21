@@ -639,7 +639,123 @@ class UkraineSettlementsUpdaterTest {
         org.mockito.InOrder order = org.mockito.Mockito.inOrder(wikidata);
         order.verify(wikidata).addAliases("Q1", "ro", List.of("Velîkîi Hutir"));
         order.verify(wikidata).setLabel("Q1", "ro", "Velâkâi Hutir");
-        org.mockito.Mockito.verifyNoMoreInteractions(wikidata);
+        verifyNoOtherWikidataWrites(wikidata);
+    }
+
+    @Test
+    void oldCommuneLabelFallsBackToTransliteratedUkrainianLabel() {
+        Entity commune = new Entity("Q21681352");
+        commune.addLabel("uk", "Драбове-Барятинська сільська рада");
+        Entity village = new Entity("Q1");
+        village.addLabel("uk", "Драбове");
+        assertTrue(UkraineSettlementsUpdater.isOldCommuneItem(commune));
+        assertFalse(UkraineSettlementsUpdater.isOldCommuneItem(village));
+
+        IcuTransliterationService transliteration = mock(IcuTransliterationService.class);
+        when(transliteration.transliterate("Драбове-Барятинська", "uk"))
+                .thenReturn("Drabove-Bareatânska");
+        TestableUpdater updater = new TestableUpdater();
+        updater.setTransliterationService(transliteration);
+        assertEquals("Drabove-Bareatânska", updater.resolveOldCommuneLabel(commune));
+    }
+
+    @Test
+    void movesSingleVillageCommuneArticleToVillageItem() throws Exception {
+        Wiki wiki = mock(Wiki.class);
+        when(wiki.getPageText(List.of("Apoleanka, Babanka"))).thenReturn(List.of(
+                "'''Apoleanka''' este o comună în [[Raionul Babanka, Cerkasî|raionul Babanka]],"
+                        + " [[regiunea Cerkasî]], [[Ucraina]], formată numai din satul de reședință."));
+        Wikibase wikidata = mock(Wikibase.class);
+        TestableUpdater updater = new TestableUpdater();
+        updater.setServices(wiki, wikidata);
+        updater.setWikidataLabelsReport(new java.io.PrintWriter(java.io.Writer.nullWriter()));
+        updater.markWikidataLoggedIn();
+        Entity commune = new Entity("Q10");
+        commune.addLabel("ro", "Apoleanska silska rada");
+        commune.addDescription("ro", "comună în Ucraina");
+        Entity village = new Entity("Q20");
+        System.setProperty("ukraine.updater.applyChanges", "true");
+        try {
+            updater.relinkSingleVillageCommune("Apoleanka, Babanka", commune, village,
+                    "Apoleanka", "Cerkasî");
+        } finally {
+            System.clearProperty("ukraine.updater.applyChanges");
+        }
+
+        org.mockito.InOrder order = org.mockito.Mockito.inOrder(wikidata);
+        order.verify(wikidata).setSitelink("Q10", "rowiki", "");
+        order.verify(wikidata).setSitelink("Q20", "rowiki", "Apoleanka, Babanka");
+        order.verify(wikidata).setDescription("Q10", "ro",
+                "fostă comună în raionul Babanka, regiunea Cerkasî, Ucraina");
+        order.verify(wikidata).setLabel("Q10", "ro", "Apoleanka");
+        org.mockito.Mockito.verify(wikidata).addAliases("Q10", "ro", List.of("Apoleanska silska rada"));
+        verifyNoOtherWikidataWrites(wikidata);
+    }
+
+    @Test
+    void romanianDescriptionIsOnlyWrittenWhenDifferent() throws Exception {
+        Wikibase wikidata = mock(Wikibase.class);
+        TestableUpdater updater = new TestableUpdater();
+        updater.setServices(mock(Wiki.class), wikidata);
+        updater.setWikidataLabelsReport(new java.io.PrintWriter(java.io.Writer.nullWriter()));
+        updater.markWikidataLoggedIn();
+        String description = "comunitate teritorială în raionul Uman, regiunea Cerkasî, Ucraina";
+        Entity unchanged = new Entity("Q1");
+        unchanged.addDescription("ro", description);
+        Entity changed = new Entity("Q2");
+        changed.addDescription("ro", "hromadă din Ucraina");
+        System.setProperty("ukraine.updater.applyChanges", "true");
+        try {
+            updater.updateRomanianDescription(unchanged, description);
+            updater.updateRomanianDescription(changed, description);
+        } finally {
+            System.clearProperty("ukraine.updater.applyChanges");
+        }
+        verify(wikidata).setDescription("Q2", "ro", description);
+        verifyNoOtherWikidataWrites(wikidata);
+    }
+
+    @Test
+    void settlementDescriptionAddsHromadaOnCollision() throws Exception {
+        String base = UkraineSettlementsUpdater.settlementDescription("un sat", null, "Uman",
+                "Cerkasî");
+        String withHromada = UkraineSettlementsUpdater.settlementDescription("un sat",
+                "comunitatea teritorială rurală Babanka", "Uman", "Cerkasî");
+        assertEquals("sat în raionul Uman, regiunea Cerkasî, Ucraina", base);
+        assertEquals("sat în comunitatea teritorială rurală Babanka, raionul Uman, regiunea Cerkasî,"
+                + " Ucraina", withHromada);
+
+        Wikibase wikidata = mock(Wikibase.class);
+        // wiki-java reports API errors as UnknownError carrying the raw response
+        UnknownError collision = new UnknownError("MW API error. Server response was: <?xml version=\"1.0\"?>"
+                + "<api><error code=\"modification-failed\" info=\"Item [[Q9|Q9]] already has label"
+                + " &quot;Apoleanka&quot; associated with language code ro, using the same description"
+                + " text.\"><messages><message name=\"wikibase-validator-label-with-description-conflict\">"
+                + "</message></messages></error></api>");
+        org.mockito.Mockito.doThrow(collision).when(wikidata).setDescription("Q1", "ro", base);
+        org.mockito.Mockito.doThrow(collision).doNothing().when(wikidata)
+                .setLabel("Q2", "ro", "Apoleanka");
+        TestableUpdater updater = new TestableUpdater();
+        updater.setServices(mock(Wiki.class), wikidata);
+        updater.setWikidataLabelsReport(new java.io.PrintWriter(java.io.Writer.nullWriter()));
+        updater.markWikidataLoggedIn();
+        Entity collidingDescription = new Entity("Q1");
+        collidingDescription.addLabel("ro", "Apoleanka");
+        Entity collidingLabel = new Entity("Q2");
+        collidingLabel.addLabel("ro", "Apolianka");
+        collidingLabel.addDescription("ro", base);
+        System.setProperty("ukraine.updater.applyChanges", "true");
+        try {
+            assertTrue(updater.updateRomanianDescription(collidingDescription, base, withHromada));
+            assertTrue(updater.updateRomanianLabel(collidingLabel, "Apoleanka", withHromada));
+        } finally {
+            System.clearProperty("ukraine.updater.applyChanges");
+        }
+        verify(wikidata).setDescription("Q1", "ro", withHromada);
+        org.mockito.InOrder order = org.mockito.Mockito.inOrder(wikidata);
+        order.verify(wikidata).setLabel("Q2", "ro", "Apoleanka");
+        order.verify(wikidata).setDescription("Q2", "ro", withHromada);
+        order.verify(wikidata).setLabel("Q2", "ro", "Apoleanka");
     }
 
     @Test
@@ -941,6 +1057,12 @@ class UkraineSettlementsUpdaterTest {
         assertEquals("'''Kirove''' a fost o comună",
                 UkraineSettlementsUpdater.replaceLeadBoldName(
                         "'''Kirove''' a fost o comună", "Sahunivka"));
+    }
+
+    /** Writes go through WikidataCacheManager, which first checks for stored credentials. */
+    private static void verifyNoOtherWikidataWrites(Wikibase wikidata) {
+        verify(wikidata, org.mockito.Mockito.atLeast(0)).hasStoredCredentials();
+        org.mockito.Mockito.verifyNoMoreInteractions(wikidata);
     }
 
     private static void addItemClaim(Entity entity, String propertyId, String targetId) {
