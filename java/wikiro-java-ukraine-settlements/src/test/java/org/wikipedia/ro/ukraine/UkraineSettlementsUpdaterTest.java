@@ -525,7 +525,51 @@ class UkraineSettlementsUpdaterTest {
         updater.setServices(mock(Wiki.class), wikidata);
         updater.setTransliterationService(transliteration);
 
-        assertEquals("Stebliv", updater.resolveNewHromadaName(hromada));
+        assertEquals("Stebliv", updater.resolveNewHromadaName(hromada, false));
+    }
+
+    @Test
+    void usesRomanianSettlementNameForHromadaWhereRomanianNamesArePreferred() throws Exception {
+        Entity capital = new Entity("Q20");
+        capital.addLabel("uk", "Глибока");
+        capital.addLabel("ro", "Adâncata");
+        Entity namedAfterPerson = new Entity("Q30");
+        namedAfterPerson.addLabel("uk", "Тарас Шевченко");
+        namedAfterPerson.addLabel("ro", "Taras Șevcenko (poet)");
+        Wikibase wikidata = mock(Wikibase.class);
+        when(wikidata.getWikibaseItemById(any(String.class))).thenAnswer(invocation ->
+                switch ((String) invocation.getArgument(0)) {
+                    case "Q20" -> capital;
+                    case "Q30" -> namedAfterPerson;
+                    default -> null;
+                });
+        IcuTransliterationService transliteration = mock(IcuTransliterationService.class);
+        when(transliteration.transliterate("Глибока", "uk")).thenReturn("Hlîboka");
+        when(transliteration.transliterate("Тарас Шевченко", "uk")).thenReturn("Taras Șevcenko");
+        TestableUpdater updater = new TestableUpdater();
+        updater.setServices(mock(Wiki.class), wikidata);
+        updater.setTransliterationService(transliteration);
+
+        Entity unlabelled = new Entity("Q1");
+        addItemClaim(unlabelled, "P36", "Q20");
+        assertEquals("Adâncata", updater.resolveNewHromadaName(unlabelled, true));
+        assertEquals("Hlîboka", updater.resolveNewHromadaName(unlabelled, false));
+
+        Entity transliteratedLabel = new Entity("Q2");
+        transliteratedLabel.addLabel("ro", "Hlîboka");
+        addItemClaim(transliteratedLabel, "P36", "Q20");
+        assertEquals("Adâncata", updater.resolveNewHromadaName(transliteratedLabel, true));
+
+        Entity customLabel = new Entity("Q3");
+        customLabel.addLabel("ro", "Altă denumire");
+        addItemClaim(customLabel, "P36", "Q20");
+        assertEquals("Altă denumire", updater.resolveNewHromadaName(customLabel, true));
+
+        Entity namedAfterNonSettlement = new Entity("Q4");
+        addItemClaim(namedAfterNonSettlement, "P138", "Q30");
+        addItemClaim(namedAfterNonSettlement, "P36", "Q20");
+        assertEquals("Taras Șevcenko",
+                updater.resolveNewHromadaName(namedAfterNonSettlement, true));
     }
 
     @Test
@@ -690,6 +734,33 @@ class UkraineSettlementsUpdaterTest {
         order.verify(wikidata).setLabel("Q10", "ro", "Apoleanka");
         org.mockito.Mockito.verify(wikidata).addAliases("Q10", "ro", List.of("Apoleanska silska rada"));
         verifyNoOtherWikidataWrites(wikidata);
+    }
+
+    @Test
+    void linksCreatedArticleToItemOnlyWhenApplyingChanges() throws Exception {
+        Wikibase wikidata = mock(Wikibase.class);
+        TestableUpdater updater = new TestableUpdater();
+        updater.setServices(mock(Wiki.class), wikidata);
+        updater.markWikidataLoggedIn();
+        java.io.StringWriter report = new java.io.StringWriter();
+        java.io.PrintWriter reportWriter = new java.io.PrintWriter(report, true);
+        Entity hromada = new Entity("Q30");
+        String title = "Comunitatea teritorială Babanka, Uman";
+
+        updater.linkRowikiArticle(hromada, title, reportWriter);
+        verifyNoOtherWikidataWrites(wikidata);
+        System.setProperty("ukraine.updater.applyChanges", "true");
+        try {
+            updater.linkRowikiArticle(hromada, title, reportWriter);
+        } finally {
+            System.clearProperty("ukraine.updater.applyChanges");
+        }
+
+        verify(wikidata).setSitelink("Q30", "rowiki", title);
+        verifyNoOtherWikidataWrites(wikidata);
+        assertEquals(title, hromada.getSitelinks().get("rowiki").getPageName());
+        assertTrue(report.toString().contains("PROPOSED LINK Q30 -> " + title));
+        assertTrue(report.toString().contains("LINKED Q30 -> " + title));
     }
 
     @Test

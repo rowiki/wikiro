@@ -21,10 +21,12 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import javax.security.auth.login.FailedLoginException;
 import javax.security.auth.login.LoginException;
@@ -955,19 +957,32 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             applyArticleChange(title, articleText,
                     "Creare articol despre " + type.singular() + " " + name);
             missingSettlementsReport.println("CREATED " + title);
-            try {
-                if (!wikidataLoggedIn) {
-                    loginToWikidata();
-                }
-                wikidataCache().setSitelink(entity.getId(), "rowiki", title);
-                missingSettlementsReport.println("LINKED " + entity.getId() + " -> " + title);
-            } catch (IOException | WikibaseException e) {
-                missingSettlementsReport.println("SITELINK FAILED " + entity.getId()
-                        + " -> " + title + ": " + e.getMessage());
-            }
+            linkRowikiArticle(entity, title, missingSettlementsReport);
         }
         updateRomanianLabel(entity, name);
         registerNewHromada(hromada, raion, raionName, entity, name, regionName);
+    }
+
+    /**
+     * Links a rowiki article to its Wikidata item; in dry runs the link is only proposed.
+     * Wikidata refuses the link if the article already belongs to another item.
+     */
+    void linkRowikiArticle(Entity entity, String title, PrintWriter report) {
+        String line = entity.getId() + " -> " + title;
+        if (!shouldApplyChanges()) {
+            report.println("PROPOSED LINK " + line);
+            return;
+        }
+        try {
+            if (!wikidataLoggedIn) {
+                loginToWikidata();
+            }
+            wikidataCache().setSitelink(entity.getId(), "rowiki", title);
+            entity.addSitelink(new Sitelink("rowiki", title));
+            report.println("LINKED " + line);
+        } catch (IOException | WikibaseException e) {
+            report.println("SITELINK FAILED " + line + ": " + e.getMessage());
+        }
     }
 
     /**
@@ -2513,6 +2528,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 + raion.regionName + "]]\n"
                 + "[[Categorie:Regiunea " + raion.regionName + "]]";
         boolean titleExists = wiki.exists(Collections.singletonList(title))[0];
+        if (titleExists && isOwnUnlinkedArticle(title)) {
+            // An article created by an earlier run that was never linked to the raion item
+            normalizeExistingNewRaion(title, articleText, raion, nameOnWikidata);
+            linkRowikiArticle(raion.entity, title, newRaionsReport);
+            return;
+        }
 
         newRaionsReport.println("-------- " + title + " [" + raion.entity.getId() + "] -------");
         newRaionsReport.println(articleText);
@@ -2539,9 +2560,21 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             applyArticleChange(title, articleText,
                     "Creare articol despre raionul " + raion.name + ", Ucraina");
             newRaionsReport.println("CREATED " + title);
+            linkRowikiArticle(raion.entity, title, newRaionsReport);
         } else {
             newRaionsReport.println("PROPOSED " + title);
         }
+    }
+
+    /** Whether the page is not linked to any Wikidata item and was created by the bot's account. */
+    private boolean isOwnUnlinkedArticle(String title) throws IOException, WikibaseException {
+        if (getWikidataEntityByArticle("rowiki", title) != null) {
+            return false;
+        }
+        Wiki.User currentUser = wiki.getCurrentUser();
+        Wiki.Revision firstRevision = currentUser != null ? wiki.getFirstRevision(title) : null;
+        return firstRevision != null
+                && currentUser.getUsername().equals(firstRevision.getUser());
     }
 
     /** Sets the Romanian Wikidata label and description of a new raion. */
@@ -3005,7 +3038,8 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
         private void processNewHromada(NewHromadaData hromada)
                 throws IOException, WikibaseException {
-            String hromadaName = resolveNewHromadaName(hromada.entity);
+            String hromadaName = resolveNewHromadaName(hromada.entity,
+                    prefersRomanianNames(hromada.regionName, hromada.raion));
             if (hromadaName == null) {
                 hromadasReport.println("SKIPPED " + hromada.entity.getId()
                         + ": hromada name unavailable; " + hromadaNameSources(hromada.entity));
@@ -3017,8 +3051,24 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             updateRomanianLabel(hromada.entity, hromadaName);
             collectHromadaSettlements(hromada);
             String articleText = buildNewHromadaArticle(hromada, hromadaName);
+            Sitelink existingSitelink = hromada.entity.getSitelinks().get("rowiki");
+            if (existingSitelink != null) {
+                String existingTitle = existingSitelink.getPageName();
+                if (isRenameableHromadaTitle(existingTitle, articleTitle, hromada.raionName)) {
+                    hromadasReport.println("MOVE " + existingTitle + " -> " + articleTitle);
+                    renamingsReport.println(existingTitle + " --> " + articleTitle);
+                    applyArticleMove(existingTitle, articleTitle,
+                            "Denumirea comunității teritoriale după numele localității");
+                    if (shouldApplyChanges()) {
+                        existingTitle = articleTitle;
+                    }
+                }
+                normalizeExistingNewHromada(existingTitle, articleText, hromada);
+                return;
+            }
             if (wiki.exists(Collections.singletonList(articleTitle))[0]) {
                 normalizeExistingNewHromada(articleTitle, articleText, hromada);
+                linkRowikiArticle(hromada.entity, articleTitle, hromadasReport);
                 return;
             }
             hromadasReport.println("-------- " + articleTitle + " [" + hromada.entity.getId()
@@ -3029,6 +3079,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 applyArticleChange(articleTitle, articleText,
                         "Creare articol despre comunitatea teritorială " + hromadaName);
                 hromadasReport.println("CREATED " + articleTitle);
+                linkRowikiArticle(hromada.entity, articleTitle, hromadasReport);
             } else {
                 hromadasReport.println("PROPOSED " + articleTitle);
             }
@@ -3058,17 +3109,57 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     ? "UPDATED " + articleTitle : "PROPOSED " + articleTitle);
         }
 
-        String resolveNewHromadaName(Entity hromadaEntity)
+        /**
+         * Resolves the hromada name: its Romanian label, else the transliterated name of its
+         * eponym (P138) or capital (P36). Where Romanian names are preferred and the hromada is
+         * named after one of its settlements, that settlement's Romanian name is used instead,
+         * also replacing a Romanian label that merely copies the transliterated name.
+         */
+        String resolveNewHromadaName(Entity hromadaEntity, boolean preferRomanian)
                 throws IOException, WikibaseException {
             String romanianLabel = hromadaEntity.getLabels().get("ro");
-            if (romanianLabel != null && !looksLikeRaionLabel(romanianLabel)) {
-                return extractHromadaProperName(romanianLabel);
-            }
+            String labelName = romanianLabel != null && !looksLikeRaionLabel(romanianLabel)
+                    ? extractHromadaProperName(romanianLabel) : null;
             Entity namingEntity = firstClaimedEntity(hromadaEntity, P138);
             if (namingEntity == null) {
                 namingEntity = firstClaimedEntity(hromadaEntity, P36);
             }
-            return namingEntity != null ? preferredUkrainianNameTransliterated(namingEntity) : null;
+            String transliterated = namingEntity != null
+                    ? preferredUkrainianNameTransliterated(namingEntity) : null;
+            if (preferRomanian && namingEntity != null
+                    && isHromadaSettlement(hromadaEntity, namingEntity)) {
+                String romanianName = resolveEntityDisplayName(namingEntity, true);
+                if (romanianName != null && (labelName == null
+                        || labelName.equalsIgnoreCase(transliterated)
+                        || labelName.equalsIgnoreCase(romanianName))) {
+                    return romanianName;
+                }
+            }
+            return labelName != null ? labelName : transliterated;
+        }
+
+        /**
+         * Whether an article titled in the bot's "Comunitatea teritorială X, Raion" pattern should
+         * be moved to the newly resolved title: only if the destination is free or a redirect.
+         */
+        private boolean isRenameableHromadaTitle(String existingTitle, String articleTitle,
+                String raionName) throws IOException {
+            if (existingTitle.equals(articleTitle)
+                    || !existingTitle.startsWith("Comunitatea teritorială ")
+                    || !existingTitle.endsWith(", " + raionName)) {
+                return false;
+            }
+            return !wiki.exists(Collections.singletonList(articleTitle))[0]
+                    || !resolveRedirect(articleTitle).equals(articleTitle);
+        }
+
+        /** Whether the entity is the hromada's capital (P36) or one of its settlements (P1383). */
+        private boolean isHromadaSettlement(Entity hromadaEntity, Entity entity) {
+            return Stream.of(hromadaEntity.getBestClaims(P36), hromadaEntity.getClaims(P1383))
+                    .filter(Objects::nonNull)
+                    .flatMap(Set::stream)
+                    .anyMatch(claim -> claim.getValue() instanceof Item item
+                            && entity.getId().equals(item.getEnt().getId()));
         }
 
         static boolean looksLikeRaionLabel(String label) {
@@ -3235,7 +3326,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     detailParagraphs.add(capitalize(type.plural()) + " comunității teritoriale sunt:\n"
                             + "{{Coloane-start|num=2}}\n* "
                             + String.join("\n* ", links)
-                            + "\n{{Coloane-sfârsit}}");
+                            + "\n{{Coloane-sfârșit}}");
                 }
             }
             return new HromadaComposition(joinWithAnd(summaryParts, "; "), detailParagraphs);
