@@ -76,6 +76,10 @@ class UkraineSettlementsUpdaterTest {
         assertEquals("Șpola", UkraineSettlementsUpdater.extractHromadaProperName(
                 "hromada teritorială urbană Șpola"));
         assertEquals("Nume simplu", UkraineSettlementsUpdater.extractHromadaProperName("Nume simplu"));
+        assertEquals("Ruska Poleana", UkraineSettlementsUpdater.extractHromadaProperName(
+                "Ruska Poleana"));
+        assertEquals("Ruska Poleana", UkraineSettlementsUpdater.extractHromadaProperName(
+                "comunitatea teritorială Ruska Poleana"));
     }
 
     @Test
@@ -1142,6 +1146,62 @@ class UkraineSettlementsUpdaterTest {
         claim.setId(entity.getId() + "-" + propertyId + "-" + targetId);
         claim.setRank(Rank.NORMAL);
         entity.addClaim(property, claim);
+    }
+
+    private static UkraineSettlementsUpdater.SettlementTitleCandidate titleCandidate(
+            String pageName, String name, String hromadaCapital, boolean urban) {
+        return new UkraineSettlementsUpdater.SettlementTitleCandidate(pageName, name, "Samar", urban,
+                () -> name + " (" + hromadaCapital + "), Samar", null);
+    }
+
+    @Test
+    void sameNameVillagesInRaionAllGetHromadaDisambiguation() throws Exception {
+        UkraineSettlementsUpdater.SettlementTitlePlan plan = UkraineSettlementsUpdater.planSettlementTitles(
+                List.of(titleCandidate("Tarasivka (Pociîno-Sofiivka), Mahdalînivka", "Tarasivka", "A", false),
+                        // already holds the shared title from an earlier, order-dependent run
+                        titleCandidate("Tarasivka, Samar", "Tarasivka", "B", false),
+                        titleCandidate("Taraso-Șevcenkivka, Mahdalînivka", "Taraso-Șevcenkivka", "A", false)),
+                (title, pageName) -> true);
+
+        assertEquals("Tarasivka (A), Samar",
+                plan.titles().get("Tarasivka (Pociîno-Sofiivka), Mahdalînivka"));
+        assertEquals("Tarasivka (B), Samar", plan.titles().get("Tarasivka, Samar"));
+        assertEquals("Taraso-Șevcenkivka, Samar",
+                plan.titles().get("Taraso-Șevcenkivka, Mahdalînivka"));
+        assertEquals(List.of("Tarasivka (Pociîno-Sofiivka), Mahdalînivka", "Tarasivka, Samar"),
+                plan.ambiguous().get("Tarasivka, Samar").stream()
+                        .map(UkraineSettlementsUpdater.SettlementTitleCandidate::pageName).toList());
+        assertEquals(1, plan.ambiguous().size());
+    }
+
+    @Test
+    void singleUrbanSettlementKeepsRaionTitleAgainstSameNameVillages() throws Exception {
+        UkraineSettlementsUpdater.SettlementTitlePlan plan = UkraineSettlementsUpdater.planSettlementTitles(
+                List.of(titleCandidate("Tarasivka, Mejova", "Tarasivka", "A", false),
+                        titleCandidate("Tarasivka (oraș)", "Tarasivka", "B", true)),
+                (title, pageName) -> !"Tarasivka".equals(title));
+
+        assertEquals("Tarasivka (A), Samar", plan.titles().get("Tarasivka, Mejova"));
+        assertEquals("Tarasivka, Samar", plan.titles().get("Tarasivka (oraș)"));
+        assertTrue(plan.ambiguous().isEmpty());
+    }
+
+    @Test
+    void composesSettlementDisambiguationPage() {
+        String text = UkraineSettlementsUpdater.settlementDisambiguationText("Tarasivka", "Q1",
+                "Samar", "Dnipropetrovsk", List.of(
+                        new UkraineSettlementsUpdater.DisambiguationEntry("Tarasivka (Vasîlkivka), Samar",
+                                "Tarasivka", "Q3", "comunitatea teritorială rurală Vasîlkivka"),
+                        new UkraineSettlementsUpdater.DisambiguationEntry("Tarasivka (Andriivka), Samar",
+                                "Tarasivka", "Q2", "comunitatea teritorială rurală Andriivka")));
+
+        assertEquals("În {{Ill-wd|Q1|3=raionul Samar}} din [[regiunea Dnipropetrovsk]], [[Ucraina]], "
+                + "există mai multe localități cu numele '''Tarasivka''':\n"
+                + "* [[Tarasivka (Andriivka), Samar|Tarasivka]], "
+                + "{{Ill-wd|Q2|3=comunitatea teritorială rurală Andriivka}}\n"
+                + "* [[Tarasivka (Vasîlkivka), Samar|Tarasivka]], "
+                + "{{Ill-wd|Q3|3=comunitatea teritorială rurală Vasîlkivka}}\n"
+                + "\n{{Dezambiguizare}}", text);
     }
 
     private static final class TestableUpdater extends UkraineSettlementsUpdater {

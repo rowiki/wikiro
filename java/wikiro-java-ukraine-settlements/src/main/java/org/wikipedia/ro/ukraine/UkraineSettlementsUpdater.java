@@ -246,6 +246,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     private Map<String, NewHromadaData> newHromadas = new LinkedHashMap<>();
     private Map<String, NewRaionData> newRaions = new LinkedHashMap<>();
     private Map<String, Optional<String>> oldRaionNewNames = new LinkedHashMap<>();
+    /** Settlement renames of the current region, resolved together once all its settlements are seen. */
+    private Map<String, SettlementTitleCandidate> pendingSettlementRenames = new LinkedHashMap<>();
+    /** Titles proposed for settlements earlier in this run (title -> page), so dry runs see them too. */
+    private final Map<String, String> claimedSettlementTitles = new LinkedHashMap<>();
+    /** "Name, Raion" titles shared by several settlements, kept free for a disambiguation page. */
+    private final Set<String> ambiguousSettlementTitles = new LinkedHashSet<>();
     private boolean wikidataLoggedIn;
     private final MemoryMXBean memoryBean = ManagementFactory.getMemoryMXBean();
 
@@ -330,7 +336,11 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 newHromadas = new LinkedHashMap<>();
                 newRaions = new LinkedHashMap<>();
                 oldRaionNewNames = new LinkedHashMap<>();
+                pendingSettlementRenames = new LinkedHashMap<>();
 
+                // Settlements are first looked up, so that the titles (and the Wikidata
+                // descriptions of same-name settlements) are chosen for the whole region at once.
+                List<SettlementData> regionSettlements = new ArrayList<>();
                 for (String pattern : SETTLEMENT_CATEGORY_PATTERNS) {
                     String settlementCategory = String.format(pattern, regionName);
                     String settlementType = settlementTypeFromPattern(pattern);
@@ -343,24 +353,38 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     }
                     for (String settlement : settlements) {
                         try {
-                            processSettlement(settlement, regionName, settlementType);
+                            Optional.ofNullable(analyzeSettlement(settlement, regionName, settlementType))
+                                    .ifPresent(regionSettlements::add);
                         } catch (IOException e) {
                             System.err.println("Could not process settlement " + settlement + ": " + e);
-                        }
-                        processedCount++;
-                        if (processedCount % MEMORY_LOG_INTERVAL == 0) {
-                            logMemoryUsage("After " + processedCount + " settlements");
                         }
                     }
                 }
                 for (String commune : findSingleVillageCommuneArticles(regionName)) {
                     try {
-                        processSettlement(commune, regionName, "un sat");
+                        Optional.ofNullable(analyzeSettlement(commune, regionName, "un sat"))
+                                .ifPresent(regionSettlements::add);
                     } catch (IOException e) {
                         System.err.println("Could not process single-village commune " + commune + ": " + e);
                     }
-                    processedCount++;
                 }
+                SettlementTitlePlan titlePlan = planPendingSettlementTitles();
+                Set<String> ambiguousPages = new LinkedHashSet<>();
+                titlePlan.ambiguous().values().forEach(members -> members
+                        .forEach(member -> ambiguousPages.add(member.pageName())));
+                for (SettlementData settlement : regionSettlements) {
+                    try {
+                        processSettlement(settlement, ambiguousPages.contains(settlement.pageName()));
+                    } catch (IOException e) {
+                        System.err.println("Could not process settlement " + settlement.pageName()
+                                + ": " + e);
+                    }
+                    processedCount++;
+                    if (processedCount % MEMORY_LOG_INTERVAL == 0) {
+                        logMemoryUsage("After " + processedCount + " settlements");
+                    }
+                }
+                renamePendingSettlements(titlePlan);
                 processOldCommunes(regionName);
                 processOldRaions(regionName);
                 processMissingSettlements(regionName);
@@ -405,7 +429,18 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         }
     }
 
-    private void processSettlement(String pageName, String regionName, String settlementType)
+    /** What is looked up about a settlement article before its region's titles are planned. */
+    private record SettlementData(String pageName, String regionName, String settlementType,
+            boolean hamlet, Entity wdEntity, Entity hromadaEntity, Entity raionEntity,
+            Entity singleVillageCommuneEntity, boolean useExistingRoName, String settlementName,
+            String oldNames, String hromadaQid, String hromadaName, String raionQid,
+            String raionName, String pageText) {}
+
+    /**
+     * Looks the settlement up (Wikidata items, names, article text) without changing anything
+     * but the reports, and queues it for renaming. Returns null if it is to be skipped.
+     */
+    private SettlementData analyzeSettlement(String pageName, String regionName, String settlementType)
             throws IOException {
         Entity wdEntity = null;
         Entity hromadaEntity = null;
@@ -421,7 +456,7 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     textChangesReport.println("SKIPPED " + pageName + ": linked to commune item "
                             + wdEntity.getId() + ", but village item " + village.getId()
                             + " already has the article [[" + villageSitelink.getPageName() + "]]");
-                    return;
+                    return null;
                 }
                 singleVillageCommuneEntity = wdEntity;
                 wdEntity = village;
@@ -451,7 +486,6 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         // Areas with Romanian names keep their pre-existing Romanian name/title;
         // elsewhere the settlement is (re)named after a transliteration of its Ukrainian name.
         boolean useExistingRoName = prefersRomanianNames(regionName, raionEntity);
-        boolean labelUpdated = false;
         String settlementName = resolveSettlementName(pageName, wdEntity, useExistingRoName);
         String oldNames = buildOldNamesParameters(wdEntity);
         if (oldNames != null) {
@@ -469,10 +503,51 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         // New raion QID and name
         String raionQid = raionEntity != null ? raionEntity.getId() : null;
         String raionName = computeRaionName(raionEntity, regionName);
-        String proposedSettlementTitle = null;
 
-        if (singleVillageCommuneEntity != null) {
-            relinkSingleVillageCommune(pageName, singleVillageCommuneEntity, wdEntity,
+        String pageText = fetchPageText(pageName);
+        if (SINGLE_VILLAGE_COMMUNE_PATTERN.matcher(extractIntro(pageText)).find()
+                && (wdEntity == null || classifySettlement(wdEntity) != SettlementType.VILLAGE)) {
+            textChangesReport.println("SKIPPED " + pageName
+                    + ": single-village commune article not linked to a village item");
+            return null;
+        }
+
+        if (!useExistingRoName && settlementName != null && !settlementName.isBlank()) {
+            boolean plainNamePreferred = "un oraș".equals(settlementType) || isUrbanTypeSettlement(wdEntity);
+            Entity hromadaForTitle = hromadaEntity;
+            pendingSettlementRenames.put(pageName, new SettlementTitleCandidate(pageName,
+                    settlementName, raionName, plainNamePreferred,
+                    () -> hromadaDisambiguatedTitle(settlementName, raionName, hromadaForTitle),
+                    new SettlementPlace(regionName, raionQid, hromadaQid, hromadaName)));
+        }
+        return new SettlementData(pageName, regionName, settlementType, hamlet, wdEntity,
+                hromadaEntity, raionEntity, singleVillageCommuneEntity, useExistingRoName,
+                settlementName, oldNames, hromadaQid, hromadaName, raionQid, raionName, pageText);
+    }
+
+    /**
+     * Writes the settlement's changes: Wikidata description and label, article text. Settlements
+     * sharing their "Name, Raion" title with others ({@code ambiguousName}) get the hromada in
+     * their description from the start, as the plain one would collide on Wikidata.
+     */
+    private void processSettlement(SettlementData data, boolean ambiguousName) throws IOException {
+        String pageName = data.pageName();
+        String regionName = data.regionName();
+        String settlementType = data.settlementType();
+        boolean hamlet = data.hamlet();
+        Entity wdEntity = data.wdEntity();
+        Entity hromadaEntity = data.hromadaEntity();
+        Entity raionEntity = data.raionEntity();
+        String settlementName = data.settlementName();
+        String oldNames = data.oldNames();
+        String hromadaQid = data.hromadaQid();
+        String hromadaName = data.hromadaName();
+        String raionQid = data.raionQid();
+        String raionName = data.raionName();
+        boolean labelUpdated = false;
+
+        if (data.singleVillageCommuneEntity() != null) {
+            relinkSingleVillageCommune(pageName, data.singleVillageCommuneEntity(), wdEntity,
                     settlementName, regionName);
         }
 
@@ -482,28 +557,16 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
         if (wdEntity != null && !isOldCommuneItem(wdEntity)) {
             hromadaDescription = hromadaName == null ? null
                     : settlementDescription(settlementType, hromadaName, raionName, regionName);
-            updateRomanianDescription(wdEntity,
-                    settlementDescription(settlementType, null, raionName, regionName),
-                    hromadaDescription);
+            if (ambiguousName && hromadaDescription != null) {
+                updateRomanianDescription(wdEntity, hromadaDescription);
+            } else {
+                updateRomanianDescription(wdEntity,
+                        settlementDescription(settlementType, null, raionName, regionName),
+                        hromadaDescription);
+            }
         }
 
-        // --- Renamings report ---
-        if (!useExistingRoName) {
-            boolean plainNamePreferred = "un oraș".equals(settlementType) || isUrbanTypeSettlement(wdEntity);
-            String proposedTitle = proposeTitle(pageName, settlementName, raionName,
-                    hromadaEntity, false, plainNamePreferred);
-            if (proposedTitle != null && !proposedTitle.equals(pageName)) {
-                StringBuilder renamingLine = new StringBuilder();
-                renamingLine.append(pageName).append(" --> ").append(proposedTitle);
-                // Check if the final proposed title already exists
-                boolean[] finalExists = wiki.exists(Collections.singletonList(proposedTitle));
-                if (finalExists[0] && !redirectsTo(proposedTitle, pageName)) {
-                    renamingLine.append(" EXISTS");
-                } else {
-                    proposedSettlementTitle = proposedTitle;
-                }
-                renamingsReport.println(renamingLine);
-            }
+        if (!data.useExistingRoName()) {
             labelUpdated = updateRomanianLabel(wdEntity, isOldCommuneItem(wdEntity)
                     ? resolveOldCommuneLabel(wdEntity) : settlementName, hromadaDescription);
         }
@@ -516,18 +579,11 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                     + " -- raion " + raionLink + " -- hromada " + hromadaLink);
         }
 
-        // Get article text and extract old admin info from the intro
-        List<String> texts = wiki.getPageText(Collections.singletonList(pageName));
-        String pageText = defaultString(texts != null && !texts.isEmpty() ? texts.get(0) : null);
+        // Extract old admin info from the intro
+        String pageText = data.pageText();
         String intro = extractIntro(pageText);
 
         boolean singleVillageCommune = SINGLE_VILLAGE_COMMUNE_PATTERN.matcher(intro).find();
-        if (singleVillageCommune && (wdEntity == null
-                || classifySettlement(wdEntity) != SettlementType.VILLAGE)) {
-            textChangesReport.println("SKIPPED " + pageName
-                    + ": single-village commune article not linked to a village item");
-            return;
-        }
         String oldCommuneLink = singleVillageCommune ? null
                 : extractMatch(OLD_COMMUNE_LINK_PATTERN, intro);
         String oldRaionLink = extractMatch(OLD_RAION_LINK_PATTERN, singleVillageCommune
@@ -588,10 +644,6 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
             applyArticleChange(pageName, newArticleText, singleVillageCommune
                     ? "Transformare din articol despre comună în articol despre sat"
                     : "Actualizare introducere și structură administrativă");
-        }
-        if (proposedSettlementTitle != null) {
-            applyArticleMove(pageName, proposedSettlementTitle,
-                    "Actualizare denumire");
         }
     }
 
@@ -916,11 +968,12 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
 
         boolean plainNamePreferred = type != SettlementType.VILLAGE && type != SettlementType.HAMLET;
         String title = proposeTitle("", name, raionName, hromada, preferRomanian, plainNamePreferred);
-        if (title == null || wiki.exists(Collections.singletonList(title))[0]) {
+        if (title == null || !isFreeTitle(title, "")) {
             missingSettlementsReport.println("SKIPPED " + qid + " (" + name
                     + "): no free title, last candidate " + title);
             return;
         }
+        claimedSettlementTitles.put(title, "new article " + qid);
 
         String intro = composeNewIntro(name, settlementType, hromada.getId(), hromadaName,
                 raion.getId(), raionName, regionName, null, null, false,
@@ -1323,9 +1376,207 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
     }
 
     private boolean isFreeTitle(String title, String pageName) throws IOException {
+        if (ambiguousSettlementTitles.contains(title)) {
+            return false;
+        }
+        String claimant = claimedSettlementTitles.get(title);
+        if (claimant != null && !claimant.equals(pageName)) {
+            return false;
+        }
         return title.equals(pageName)
                 || !wiki.exists(Collections.singletonList(title))[0]
                 || redirectsTo(title, pageName);
+    }
+
+    /** A settlement article that may be renamed; the hromada-disambiguated title is computed lazily. */
+    record SettlementTitleCandidate(String pageName, String name, String raionName,
+            boolean urban, java.util.function.Supplier<String> hromadaTitle, SettlementPlace place) {
+        String raionTitle() {
+            return raionName == null ? null : name + ", " + raionName;
+        }
+    }
+
+    /** Where a settlement lies, as needed for the disambiguation pages. */
+    record SettlementPlace(String regionName, String raionQid, String hromadaQid, String hromadaName) {}
+
+    /** Chosen titles by page, and the settlements sharing each ambiguous "Name, Raion" title. */
+    record SettlementTitlePlan(Map<String, String> titles,
+            Map<String, List<SettlementTitleCandidate>> ambiguous) {}
+
+    @FunctionalInterface
+    interface TitleAvailability {
+        boolean isFree(String title, String pageName) throws IOException;
+    }
+
+    /**
+     * Chooses titles for all the settlements of a region at once, so that the outcome does not
+     * depend on the processing order and dry runs propose the same titles as live runs.
+     * Cities and urban-type settlements get their plain name when it is free and not wanted by
+     * another one of them. When several settlements would get the same "Name, Raion" title,
+     * none of them is privileged: all get "Name (hromada capital), Raion", unless exactly one of
+     * them is urban, in which case that one keeps "Name, Raion".
+     */
+    static SettlementTitlePlan planSettlementTitles(Collection<SettlementTitleCandidate> candidates,
+            TitleAvailability availability) throws IOException {
+        Map<String, String> titles = new LinkedHashMap<>();
+        Map<String, List<SettlementTitleCandidate>> ambiguous = new LinkedHashMap<>();
+        Map<String, Long> urbanNameCounts = candidates.stream().filter(SettlementTitleCandidate::urban)
+                .collect(java.util.stream.Collectors.groupingBy(SettlementTitleCandidate::name,
+                        java.util.stream.Collectors.counting()));
+        Map<String, List<SettlementTitleCandidate>> byRaionTitle = new LinkedHashMap<>();
+        for (SettlementTitleCandidate candidate : candidates) {
+            if (candidate.urban() && urbanNameCounts.get(candidate.name()) == 1
+                    && availability.isFree(candidate.name(), candidate.pageName())) {
+                titles.put(candidate.pageName(), candidate.name());
+            } else if (candidate.raionTitle() == null) {
+                titles.put(candidate.pageName(), candidate.urban() ? candidate.name() : null);
+            } else {
+                byRaionTitle.computeIfAbsent(candidate.raionTitle(), key -> new ArrayList<>())
+                        .add(candidate);
+            }
+        }
+        for (Map.Entry<String, List<SettlementTitleCandidate>> group : byRaionTitle.entrySet()) {
+            List<SettlementTitleCandidate> members = group.getValue();
+            List<SettlementTitleCandidate> urbanMembers =
+                    members.stream().filter(SettlementTitleCandidate::urban).toList();
+            SettlementTitleCandidate privileged = members.size() == 1 ? members.get(0)
+                    : urbanMembers.size() == 1 ? urbanMembers.get(0) : null;
+            for (SettlementTitleCandidate member : members) {
+                String title = group.getKey();
+                if (member != privileged || !availability.isFree(title, member.pageName())) {
+                    String hromadaTitle = member.hromadaTitle().get();
+                    title = hromadaTitle != null ? hromadaTitle : title;
+                }
+                titles.put(member.pageName(), title);
+            }
+            if (privileged == null) {
+                ambiguous.put(group.getKey(), members);
+            }
+        }
+        return new SettlementTitlePlan(titles, ambiguous);
+    }
+
+    private String hromadaDisambiguatedTitle(String settlementName, String raionName,
+            Entity hromadaEntity) {
+        String capital = raionName == null ? null : findHromadaCapitalName(hromadaEntity, false);
+        return capital == null ? null : settlementName + " (" + capital + "), " + raionName;
+    }
+
+    /** Plans the titles of the settlements queued for renaming in the current region. */
+    private SettlementTitlePlan planPendingSettlementTitles() throws IOException {
+        Collection<SettlementTitleCandidate> candidates = pendingSettlementRenames.values();
+        pendingSettlementRenames = new LinkedHashMap<>();
+        SettlementTitlePlan plan = planSettlementTitles(candidates, this::isFreeTitle);
+        ambiguousSettlementTitles.addAll(plan.ambiguous().keySet());
+        return plan;
+    }
+
+    /**
+     * Reports, and in live mode performs, the planned renames of the region's settlements. A title
+     * wanted by several pages (e.g. same name and hromada capital) or taken by another page
+     * is flagged and the page is not moved.
+     */
+    private void renamePendingSettlements(SettlementTitlePlan plan) throws IOException {
+        Map<String, Long> titleCounts = plan.titles().values().stream().filter(Objects::nonNull)
+                .collect(java.util.stream.Collectors.groupingBy(title -> title,
+                        java.util.stream.Collectors.counting()));
+        Map<String, String> currentTitles = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : plan.titles().entrySet()) {
+            String pageName = entry.getKey();
+            String title = entry.getValue();
+            if (title == null || title.equals(pageName)) {
+                continue;
+            }
+            String line = pageName + " --> " + title;
+            if (titleCounts.get(title) > 1) {
+                renamingsReport.println(line + " DUPLICATE");
+            } else if (!isFreeTitle(title, pageName)) {
+                renamingsReport.println(line + " EXISTS");
+            } else {
+                renamingsReport.println(line);
+                claimedSettlementTitles.put(title, pageName);
+                try {
+                    applyArticleMove(pageName, title, "Actualizare denumire");
+                    currentTitles.put(pageName, title);
+                } catch (IOException e) {
+                    System.err.println("Could not move " + pageName + " to " + title + ": " + e);
+                }
+            }
+        }
+        for (Map.Entry<String, List<SettlementTitleCandidate>> entry : plan.ambiguous().entrySet()) {
+            try {
+                createSettlementDisambiguation(entry.getKey(), entry.getValue(), currentTitles);
+            } catch (IOException e) {
+                System.err.println("Could not create disambiguation page " + entry.getKey() + ": " + e);
+            }
+        }
+    }
+
+    record DisambiguationEntry(String title, String name, String hromadaQid, String hromadaName) {}
+
+    /**
+     * Writes (in live mode) the disambiguation page for settlements sharing a "Name, Raion"
+     * title. The page may replace a redirect (e.g. one left behind by a move) but never an
+     * article, nor a disambiguation page that already exists.
+     */
+    private void createSettlementDisambiguation(String title, List<SettlementTitleCandidate> members,
+            Map<String, String> currentTitles) throws IOException {
+        List<DisambiguationEntry> entries = new ArrayList<>();
+        for (SettlementTitleCandidate member : members) {
+            String target = currentTitles.getOrDefault(member.pageName(), member.pageName());
+            if (target.equals(title)) {
+                renamingsReport.println("DISAMBIGUATION SKIPPED " + title
+                        + ": the title still holds the article [[" + member.pageName() + "]]");
+                return;
+            }
+            SettlementPlace place = member.place();
+            entries.add(new DisambiguationEntry(target, member.name(),
+                    place != null ? place.hromadaQid() : null, place != null ? place.hromadaName() : null));
+        }
+        if (wiki.exists(Collections.singletonList(title))[0]) {
+            boolean movedAway = currentTitles.containsKey(title);
+            if (!movedAway && resolveRedirect(title).equals(title)) {
+                String text = fetchPageText(title);
+                renamingsReport.println((DISAMBIGUATION_TEMPLATE_PATTERN.matcher(text).find()
+                        ? "DISAMBIGUATION EXISTS " : "DISAMBIGUATION SKIPPED (existing article) ")
+                        + title);
+                return;
+            }
+        }
+        SettlementPlace place = members.stream().map(SettlementTitleCandidate::place)
+                .filter(Objects::nonNull).findFirst().orElse(new SettlementPlace(null, null, null, null));
+        String text = settlementDisambiguationText(members.get(0).name(),
+                place.raionQid(), members.get(0).raionName(), place.regionName(), entries);
+        renamingsReport.println("DISAMBIGUATION " + title);
+        renamingsReport.println(text);
+        applyArticleChange(title, text, "Pagină de dezambiguizare pentru localitățile "
+                + members.get(0).name() + " din raionul " + members.get(0).raionName());
+    }
+
+    static String settlementDisambiguationText(String name, String raionQid, String raionName,
+            String regionName, List<DisambiguationEntry> entries) {
+        StringBuilder text = new StringBuilder("În ");
+        text.append(raionQid != null
+                ? "{{Ill-wd|" + raionQid + "|3=raionul " + raionName + "}}"
+                : "raionul " + raionName);
+        if (regionName != null) {
+            text.append(" din [[regiunea ").append(regionName).append("]]");
+        }
+        text.append(", [[Ucraina]], există mai multe localități cu numele '''")
+                .append(name).append("''':\n");
+        entries.stream()
+                .sorted(Comparator.comparing(DisambiguationEntry::hromadaName,
+                        Comparator.nullsLast(ROMANIAN_COLLATOR::compare)))
+                .forEach(entry -> {
+                    text.append("* [[").append(entry.title()).append('|').append(entry.name()).append("]]");
+                    if (entry.hromadaName() != null) {
+                        text.append(", ").append(entry.hromadaQid() != null
+                                ? "{{Ill-wd|" + entry.hromadaQid() + "|3=" + entry.hromadaName() + "}}"
+                                : entry.hromadaName());
+                    }
+                    text.append('\n');
+                });
+        return text.append("\n{{Dezambiguizare}}").toString();
     }
 
     /** P31 includes Q4100864 = "urban-type settlement" */
@@ -3787,11 +4038,10 @@ public class UkraineSettlementsUpdater extends AbstractExecutable {
                 "(?iu)^(?:hromad[aă]?|comunitatea(?:\\s+teritorială)?|comuna)"
                         + "(?:\\s+(?:teritorială|urbană|rurală|de așezare))*\\s+",
                 "");
+        // Drop remaining lowercase classifier words, keeping multi-word names such as "Ruska Poleana".
         String[] words = cleaned.split("\\s+");
-        for (int index = 1; index < words.length; index++) {
-            String word = words[index];
-            int codePoint = word.codePointAt(0);
-            if (Character.isUpperCase(codePoint)) {
+        for (int index = 0; index < words.length; index++) {
+            if (!Character.isLowerCase(words[index].codePointAt(0))) {
                 return String.join(" ", java.util.Arrays.copyOfRange(words, index, words.length));
             }
         }
